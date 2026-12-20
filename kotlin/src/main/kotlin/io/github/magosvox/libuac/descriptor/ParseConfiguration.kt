@@ -11,19 +11,29 @@ import io.github.magosvox.libuac.diagnostics.UacLogger
 
 /**
  * Reads the audio structure from raw descriptor bytes: an optional device descriptor followed by
- * one configuration descriptor and everything inside it. Later configurations are not read
- * ([UacConfiguration.hasFurtherConfigurations]).
+ * every configuration descriptor and everything inside them. The configurations are walked in
+ * order and merged by (interface, alt): the first AudioControl interface met in any
+ * configuration is the one function, and a streaming alt that appears again has its format
+ * fields accumulated; its endpoints are those of the last appearance that has an OUT isochronous
+ * data endpoint, and its class-specific endpoint descriptor and `bSynchAddress` are the last
+ * seen in any appearance.
  *
  * Descriptors are walked by their `bLength` fields; a descriptor shorter than the layout its
  * type requires is skipped, and a walk that meets a length of 0 or 1, or a descriptor running
- * past the end of the bytes, stops there. Skipped and unsupported shapes are reported through
- * [logger] and, where the model has a place for them, through an explicit `Unsupported` value.
+ * past the end of the bytes, stops there. Skipped shapes are reported through [logger].
  *
- * Layouts follow USB Audio Class 1.0 (AudioControl §4.3, AudioStreaming §4.5-4.6) and USB Audio
- * Class 2.0 (§4.7-4.10). The Format Type I and III descriptors are read as the Linux driver
- * reads them (v7.3-rc7): the UAC1 layout from `include/uapi/linux/usb/audio.h` lines 510-535 and
- * `sound/usb/format.c` lines 207-262, the UAC2 layout from `audio.h` lines 552-562 and
- * `format.c` lines 56-58.
+ * Rules, for every device alike:
+ * - The device has one function: the first AudioControl interface, whose later alts and whose
+ *   successors are ignored; every AudioStreaming alt belongs to it. It is UAC2 when its AudioControl header's `bcdADC` is 0x0200 or more and UAC1
+ *   otherwise, including when there is no header. AudioStreaming interfaces are read whether or
+ *   not an AudioControl interface exists.
+ * - AS_GENERAL is read from 4 bytes (`bTerminalLink`); for UAC2 `bmFormats` is read from 10 bytes
+ *   and the channel byte from 11. A short descriptor is never rejected.
+ * - Every `bFormatType` is read with the Type I layout (channels, subframe size, bit resolution,
+ *   rate count); only `bmFormats` bit 31 marks raw data.
+ * - A UAC1 rate list that is cut short keeps the complete rates before the cut; a discrete rate outside
+ *   8000..6000000 Hz is dropped.
+ * - The class-specific endpoint descriptor that counts is the last one in the alt.
  */
 public fun parseConfiguration(raw: ByteArray, logger: UacLogger = UacLogger.NONE): UacConfiguration =
     ConfigurationParser(raw, logger).parse()
@@ -58,42 +68,63 @@ private const val AS_GENERAL = 0x01
 private const val AS_FORMAT_TYPE = 0x02
 private const val EP_GENERAL = 0x01
 
-private class FunctionBuilder(val controlInterface: Int, val iadRange: IntRange?) {
+
+private class FunctionBuilder {
+    var controlInterface: Int = NO_CONTROL_INTERFACE
     var bcdAdc: Int? = null
-    var version: UacVersion? = null
-    var memberInterfaces: List<Int> = emptyList()
     val entities = mutableListOf<AcEntity>()
     val streams = LinkedHashMap<Int, MutableList<AltBuilder>>()
+
+    /** UAC2 when the header's `bcdADC` is 0x0200 or more; UAC1 otherwise, including without a header. */
+    val version: UacVersion
+        get() = if ((bcdAdc ?: 0) >= 0x0200) UacVersion.UAC2 else UacVersion.UAC1
 }
 
-private class AltBuilder(val interfaceNumber: Int, val altSetting: Int) {
+private class AltBuilder(val interfaceNumber: Int, val altSetting: Int, val version: UacVersion) {
     var general: AsGeneral? = null
-    var generalTruncated = false
-    var formatOffset = -1
-    var formatLength = 0
-    val endpoints = mutableListOf<Endpoint>()
 
-    /** The first class-specific endpoint descriptor met after `n` endpoints (0 = before the first). */
-    val classEndpointAfter = HashMap<Int, ClassEndpoint>()
+    /** The last AS_GENERAL channel byte in 1..16; it persists across later descriptors of the alt. */
+    var channelHint = 0
+
+    // Format Type fields accumulate across every FORMAT_TYPE descriptor of the alt: a field is
+    // overwritten when a later descriptor carries a valid value and kept otherwise.
+    var formatSeen = false
+    var formatRejected: String? = null
+    var formatType = 0
+    var channels = 0
+    var channelsAssumed = false
+    var subslot = 0
+    var bits = 0
+    val discreteRates = LinkedHashSet<Int>()
+    var continuous: Pair<Int, Int>? = null
+    /** The endpoints of each appearance of this (interface, alt), in descriptor order. */
+    val groups = mutableListOf(mutableListOf<Endpoint>())
+    val endpoints: MutableList<Endpoint> get() = groups.last()
+
+    /** The last class-specific endpoint descriptor of subtype EP_GENERAL in the alt. */
+    var classEndpoint: ClassEndpoint? = null
+
+    /** `bSynchAddress` of the last qualifying UAC1 endpoint (see [EndpointPairing]). */
+    var synchAddress: Int? = null
 }
 
 private class ConfigurationParser(private val raw: ByteArray, private val logger: UacLogger) {
-    private val functions = mutableListOf<FunctionBuilder>()
-    private val unsupported = mutableListOf<UnsupportedInterface>()
-    private val iadRanges = mutableListOf<IntRange>()
+    private val function = FunctionBuilder()
+    private var controlParsed = false
+    private var anything = false
     private var device: DeviceIdentity? = null
-    private var hasFurther = false
+
+    /** `bcdADC` of the last AudioControl header met anywhere, in any AudioControl interface. */
+    private var lastHeaderBcd: Int? = null
 
     private var interfaceNumber = -1
     private var interfaceClass = -1
     private var interfaceSubclass = -1
     private var controlFunction: FunctionBuilder? = null
     private var alt: AltBuilder? = null
-    private var altVersion: UacVersion? = null
 
     fun parse(): UacConfiguration {
         var offset = 0
-        var seenConfiguration = false
         if (raw.size >= 18 && raw.u8(0) >= 18 && raw.u8(1) == DT_DEVICE) {
             device = DeviceIdentity(
                 bcdUsb = raw.u16(2),
@@ -107,14 +138,6 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
             val length = raw.u8(offset)
             if (length < 2 || offset + length > raw.size) break
             when (raw.u8(offset + 1)) {
-                DT_CONFIGURATION -> {
-                    if (seenConfiguration) {
-                        hasFurther = true
-                        break
-                    }
-                    seenConfiguration = true
-                }
-                DT_INTERFACE_ASSOCIATION -> onAssociation(offset, length)
                 DT_INTERFACE -> onInterface(offset, length)
                 DT_CS_INTERFACE -> onClassInterface(offset, length)
                 DT_ENDPOINT -> onEndpoint(offset, length)
@@ -127,13 +150,6 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
 
     // ---- standard descriptors ----------------------------------------------------------------
 
-    private fun onAssociation(offset: Int, length: Int) {
-        if (length >= 8 && raw.u8(offset + 4) == CLASS_AUDIO) {
-            val first = raw.u8(offset + 2)
-            iadRanges.add(first until first + raw.u8(offset + 3))
-        }
-    }
-
     private fun onInterface(offset: Int, length: Int) {
         if (length < 9) return
         interfaceNumber = raw.u8(offset + 2)
@@ -142,42 +158,36 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
         interfaceSubclass = raw.u8(offset + 6)
         controlFunction = null
         alt = null
-        altVersion = null
         if (interfaceClass != CLASS_AUDIO) return
         when (interfaceSubclass) {
             SUBCLASS_CONTROL -> {
-                // Only the first alt of an AudioControl interface (alt 0) opens a function; a
-                // later alt of the same interface repeats it.
-                if (functions.none { it.controlInterface == interfaceNumber }) {
-                    val range = iadRanges.lastOrNull { interfaceNumber in it }
-                    controlFunction = FunctionBuilder(interfaceNumber, range).also { functions.add(it) }
+                // The first AudioControl interface is the device's one function; its later alts
+                // and every later AudioControl interface are ignored.
+                if (!controlParsed) {
+                    controlParsed = true
+                    function.controlInterface = interfaceNumber
+                    controlFunction = function
+                } else {
+                    logger.log(UacLogger.DEBUG, "ignored further AudioControl interface $interfaceNumber alt $altSetting")
                 }
             }
             SUBCLASS_STREAMING -> {
-                val owner = ownerOf(interfaceNumber)
-                if (owner == null) {
-                    if (unsupported.none { it.interfaceNumber == interfaceNumber }) {
-                        unsupported.add(UnsupportedInterface(interfaceNumber, UnsupportedCodes.ORPHAN_STREAM_INTERFACE))
-                    }
-                } else if (owner.version != null) {
-                    val builder = AltBuilder(interfaceNumber, altSetting)
-                    owner.streams.getOrPut(interfaceNumber) { mutableListOf() }.add(builder)
-                    alt = builder
-                    altVersion = owner.version
+                val alts = function.streams.getOrPut(interfaceNumber) { mutableListOf() }
+                val existing = alts.firstOrNull { it.altSetting == altSetting }
+                val builder = if (existing != null) {
+                    // The same (interface, alt) in another configuration: a new set of endpoints, and
+                    // the channel hint starts over.
+                    existing.groups.add(mutableListOf())
+                    existing.channelHint = 0
+                    existing
+                } else {
+                    AltBuilder(interfaceNumber, altSetting, function.version).also { alts.add(it) }
                 }
+                alt = builder
+                anything = true
             }
         }
     }
-
-    /**
-     * The function that owns a streaming interface: the one whose UAC1 header lists it
-     * (`baInterfaceNr`, Table 4-2), else the one sharing its interface association, else the
-     * nearest AudioControl interface before it.
-     */
-    private fun ownerOf(streamInterface: Int): FunctionBuilder? =
-        functions.firstOrNull { streamInterface in it.memberInterfaces }
-            ?: functions.lastOrNull { it.iadRange != null && streamInterface in it.iadRange }
-            ?: functions.lastOrNull()
 
     private fun onEndpoint(offset: Int, length: Int) {
         val current = alt ?: return
@@ -186,26 +196,33 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
             return
         }
         val audioForm = length >= 9
-        current.endpoints.add(
-            Endpoint(
-                address = raw.u8(offset + 2),
-                bLength = length,
-                bmAttributes = raw.u8(offset + 3),
-                wMaxPacketSizeRaw = raw.u16(offset + 4),
-                bInterval = raw.u8(offset + 6),
-                bRefresh = if (audioForm) raw.u8(offset + 7) else null,
-                bSynchAddress = if (audioForm) raw.u8(offset + 8) else null,
-                classSpecific = null,
-            ),
+        val endpoint = Endpoint(
+            address = raw.u8(offset + 2),
+            bLength = length,
+            bmAttributes = raw.u8(offset + 3),
+            wMaxPacketSizeRaw = raw.u16(offset + 4),
+            bInterval = raw.u8(offset + 6),
+            bRefresh = if (audioForm) raw.u8(offset + 7) else null,
+            bSynchAddress = if (audioForm) raw.u8(offset + 8) else null,
+            classSpecific = null,
         )
+        current.endpoints.add(endpoint)
+        // A UAC1 asynchronous OUT data endpoint can name its feedback endpoint (UAC1 Table 4-20
+        // bSynchAddress), once an AudioControl header has been read.
+        val synch = endpoint.bSynchAddress
+        val header = lastHeaderBcd
+        if (header != null && header < 0x0200 && audioForm && !endpoint.isIn &&
+            endpoint.isIsochronous && endpoint.syncType == SyncType.ASYNCHRONOUS && synch != null && synch != 0
+        ) {
+            current.synchAddress = synch
+        }
     }
 
     private fun onClassEndpoint(offset: Int, length: Int) {
         val current = alt ?: return
-        val version = altVersion ?: return
         if (length < 4 || raw.u8(offset + 2) != EP_GENERAL) return
         val attributes = raw.u8(offset + 3)
-        val classSpecific = if (version == UacVersion.UAC1) {
+        current.classEndpoint = if (current.version == UacVersion.UAC1) {
             ClassEndpoint(
                 bmAttributes = attributes,
                 samplingFrequencyControl = (attributes and 0x01) != 0,
@@ -220,7 +237,7 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
             val controls = if (length >= 5) raw.u8(offset + 4) else 0
             ClassEndpoint(
                 bmAttributes = attributes,
-                samplingFrequencyControl = false,
+                samplingFrequencyControl = (attributes and 0x01) != 0,
                 maxPacketsOnly = (attributes and 0x80) != 0,
                 pitchControl = presence(controls),
                 dataOverrunControl = presence(controls shr 2),
@@ -229,7 +246,6 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
                 lockDelay = if (length >= 8) raw.u16(offset + 6) else 0,
             )
         }
-        current.classEndpointAfter.putIfAbsent(current.endpoints.size, classSpecific)
     }
 
     // ---- class-specific interface descriptors --------------------------------------------------
@@ -237,6 +253,7 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
     private fun onClassInterface(offset: Int, length: Int) {
         if (length < 3 || interfaceClass != CLASS_AUDIO) return
         val subtype = raw.u8(offset + 2)
+        if (interfaceSubclass == SUBCLASS_CONTROL && subtype == AC_HEADER && length >= 5) lastHeaderBcd = raw.u16(offset + 3)
         when (interfaceSubclass) {
             SUBCLASS_CONTROL -> controlFunction?.let { onAudioControl(it, subtype, offset, length) }
             SUBCLASS_STREAMING -> alt?.let { onAudioStreaming(it, subtype, offset, length) }
@@ -246,23 +263,14 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
     private fun onAudioControl(function: FunctionBuilder, subtype: Int, offset: Int, length: Int) {
         if (subtype == AC_HEADER) {
             if (length < 5) return
-            val adc = raw.u16(offset + 3)
-            function.bcdAdc = adc
-            function.version = when (adc shr 8) {
-                1 -> UacVersion.UAC1
-                2 -> UacVersion.UAC2
-                else -> null
-            }
-            if (function.version == UacVersion.UAC1 && length >= 8) {
-                val count = raw.u8(offset + 7)
-                if (length >= 8 + count) function.memberInterfaces = (0 until count).map { raw.u8(offset + 8 + it) }
-            }
+            function.bcdAdc = raw.u16(offset + 3)
             return
         }
-        val version = function.version ?: return
-        val entity = parseEntity(version, subtype, offset, length)
+        val entity = parseEntity(function.version, subtype, offset, length)
         if (entity != null) {
-            function.entities.add(entity)
+            // A later descriptor with the same identifier and kind replaces the earlier one in place.
+            val existing = function.entities.indexOfFirst { it.id == entity.id && it::class == entity::class }
+            if (existing >= 0) function.entities[existing] = entity else function.entities.add(entity)
         } else {
             logger.log(UacLogger.DEBUG, "skipped AudioControl descriptor subtype $subtype at $offset: bLength $length")
         }
@@ -277,10 +285,10 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
                 if (length < 8) null
                 else InputTerminal(id, raw.u16(offset + 4), raw.u8(offset + 6), if (uac2) raw.u8(offset + 7) else null)
             AC_OUTPUT_TERMINAL ->
-                if (length < (if (uac2) 9 else 8)) null
+                if (length < 8) null
                 else OutputTerminal(
                     id, raw.u16(offset + 4), raw.u8(offset + 6), raw.u8(offset + 7),
-                    if (uac2) raw.u8(offset + 8) else null,
+                    if (uac2 && length >= 9) raw.u8(offset + 8) else null,
                 )
             AC_FEATURE_UNIT -> parseFeatureUnit(version, id, offset, length)
             AC_MIXER_UNIT, AC_SELECTOR_UNIT -> pins(offset, length, pinCountAt = 4)?.let { SignalUnit(id, subtype, it) }
@@ -289,16 +297,20 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
             AC_UNIT_08 -> pins(offset, length, 6)?.let { SignalUnit(id, subtype, it) }
             AC_UNIT_09 -> if (uac2) pins(offset, length, 6)?.let { SignalUnit(id, subtype, it) } else null
             AC_SAMPLE_RATE_CONVERTER -> if (uac2) single(offset, length, 4)?.let { SignalUnit(id, subtype, it) } else null
-            AC_CLOCK_SOURCE ->
-                if (!uac2 || length < 6) null
-                else ClockSource(
+            AC_CLOCK_SOURCE -> {
+                // Registered from 4 bytes in either release; the attribute and control bytes are
+                // read only when present, and an absent control byte means absent controls.
+                val attributes = if (length >= 5) raw.u8(offset + 4) else null
+                val controls = if (length >= 6) raw.u8(offset + 5) else 0
+                ClockSource(
                     id = id,
-                    type = ClockType.entries[raw.u8(offset + 4) and 0x03],
-                    syncedToSof = (raw.u8(offset + 4) and 0x04) != 0,
-                    frequencyControl = presence(raw.u8(offset + 5)),
-                    validityControl = presence(raw.u8(offset + 5) shr 2),
+                    type = attributes?.let { ClockType.entries[it and 0x03] },
+                    syncedToSof = attributes != null && (attributes and 0x04) != 0,
+                    frequencyControl = presence(controls),
+                    validityControl = presence(controls shr 2),
                     associatedTerminal = if (length >= 7) raw.u8(offset + 6) else null,
                 )
+            }
             AC_CLOCK_SELECTOR -> {
                 val sources = if (uac2) pins(offset, length, 4) else null
                 if (sources == null) null
@@ -308,13 +320,16 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
                 }
             }
             AC_CLOCK_MULTIPLIER ->
-                if (!uac2 || length < 6) null
-                else ClockMultiplier(
-                    id = id,
-                    sourceId = raw.u8(offset + 4),
-                    numeratorControl = presence(raw.u8(offset + 5)),
-                    denominatorControl = presence(raw.u8(offset + 5) shr 2),
-                )
+                if (length < 5) null
+                else {
+                    val controls = if (length >= 6) raw.u8(offset + 5) else 0
+                    ClockMultiplier(
+                        id = id,
+                        sourceId = raw.u8(offset + 4),
+                        numeratorControl = presence(controls),
+                        denominatorControl = presence(controls shr 2),
+                    )
+                }
             else -> null
         }
     }
@@ -331,19 +346,20 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
     }
 
     /**
-     * Feature Unit. A length that is not an exact multiple of the control size is read as the
-     * driver reads it, dropping the remainder. UAC1 (Table 4-7): `bControlSize` at byte 5, then `ch + 1` control runs of that
-     * size, then `iFeature`. UAC2 (Table 4-13): `ch + 1` four-byte bitmaps from byte 5, then
-     * `iFeature`; there is no size field.
+     * Feature Unit. UAC1 (Table 4-7): `bControlSize` at byte 5, then control runs of that size
+     * (master first), then `iFeature`; the bytes between the header and `iFeature` must be a whole
+     * number of runs and hold at least the master run, else the unit is not read. UAC2
+     * (Table 4-13): four-byte bitmaps from byte 5, then `iFeature`; the length minus 6 must be a
+     * multiple of 4 and the length at least 10, else the unit is not read.
      */
     private fun parseFeatureUnit(version: UacVersion, id: Int, offset: Int, length: Int): FeatureUnit? {
+        if (length < 6) return null
         val sourceId = raw.u8(offset + 4)
         if (version == UacVersion.UAC1) {
-            if (length < 8) return null
+            if (length < 7) return null
             val size = raw.u8(offset + 5)
-            // The run count is the integer quotient, as the driver computes it (mixer.c line 2170).
-            val runs = if (size < 1) 0 else (length - 7) / size
-            if (runs < 1) return null
+            if (size < 1 || (length - 7) % size != 0 || length - 7 < size) return null
+            val runs = (length - 7) / size
             val channels = (0 until runs).map { run ->
                 val base = offset + 6 + run * size
                 // Controls D0..D9 (Table 4-7) fit in the first two bytes of a run.
@@ -355,8 +371,7 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
             }
             return FeatureUnit(id, sourceId, channels)
         }
-        // Integer quotient, as the driver computes it (mixer.c line 2175).
-        if (length < 10) return null
+        if (length < 10 || (length - 6) % 4 != 0) return null
         val channels = (0 until (length - 6) / 4).map { index ->
             val block = raw.u32(offset + 5 + index * 4)
             val controls = FeatureUnitControl.entries
@@ -371,174 +386,196 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
     }
 
     private fun onAudioStreaming(current: AltBuilder, subtype: Int, offset: Int, length: Int) {
-        val version = altVersion ?: return
         when (subtype) {
-            AS_GENERAL -> {
-                current.general = parseGeneral(version, offset, length)
-                current.generalTruncated = current.general == null
+            AS_GENERAL -> if (length >= 4) {
+                val parsed = parseGeneral(current.version, offset, length)
+                current.general = mergeGeneral(current.general, parsed)
+                ((parsed as? AsGeneral.Uac2)?.channels)?.takeIf { it in 1..16 }?.let { current.channelHint = it }
             }
-            AS_FORMAT_TYPE -> {
-                current.formatOffset = offset
-                current.formatLength = length
-            }
+            AS_FORMAT_TYPE -> parseFormat(current, offset, length)
         }
     }
 
     /**
-     * UAC1 (Table 4-19) needs 7 bytes. UAC2 (Table 4-27) is read from 10 bytes, which cover
-     * `bmFormats`; `bNrChannels` needs 11 and `bmChannelConfig` 15.
+     * AS_GENERAL is read from 4 bytes (`bTerminalLink`). Later fields are read when present: UAC1
+     * (Table 4-19) `bDelay` from 5 and `wFormatTag` from 7; UAC2 (Table 4-27) `bmControls` from
+     * 5, `bFormatType` from 6, `bmFormats` from 10, `bNrChannels` from 11 and `bmChannelConfig`
+     * from 15.
      */
-    private fun parseGeneral(version: UacVersion, offset: Int, length: Int): AsGeneral? =
+    private fun parseGeneral(version: UacVersion, offset: Int, length: Int): AsGeneral =
         if (version == UacVersion.UAC1) {
-            if (length < 7) null else AsGeneral.Uac1(raw.u8(offset + 3), raw.u8(offset + 4), raw.u16(offset + 5))
-        } else {
-            if (length < 10) null
-            else AsGeneral.Uac2(
+            AsGeneral.Uac1(
                 terminalLink = raw.u8(offset + 3),
-                controls = raw.u8(offset + 4),
-                formatType = raw.u8(offset + 5),
-                bmFormats = raw.u32(offset + 6),
+                delay = if (length >= 5) raw.u8(offset + 4) else null,
+                formatTag = if (length >= 7) raw.u16(offset + 5) else null,
+            )
+        } else {
+            AsGeneral.Uac2(
+                terminalLink = raw.u8(offset + 3),
+                controls = if (length >= 5) raw.u8(offset + 4) else null,
+                formatType = if (length >= 6) raw.u8(offset + 5) else null,
+                bmFormats = if (length >= 10) raw.u32(offset + 6) else null,
                 channels = if (length >= 11) raw.u8(offset + 10) else null,
                 channelConfig = if (length >= 15) raw.u32(offset + 11) else null,
             )
         }
 
     /**
-     * Format Type I and III share one layout in both releases: the Linux driver reads both with
-     * the Type I reader (`sound/usb/format.c` lines 867-868). Every other `bFormatType` is
-     * reported, never read with that layout. A UAC1 discrete rate of 0 is skipped, and a list of
-     * only zeros is out of range (format.c lines 230-257).
+     * A later AS_GENERAL keeps what an earlier one carried for every field the later one is too
+     * short to hold; `bTerminalLink` always comes from the later one.
      */
-    private fun parseFormat(version: UacVersion, general: AsGeneral?, offset: Int, length: Int): AltFormat {
-        if (length < 4) return AltFormat.Unsupported(UnsupportedCodes.FORMAT_TRUNCATED)
-        val formatType = raw.u8(offset + 3)
-        val kind = when (formatType) {
-            1 -> FormatKind.TYPE_I
-            3 -> FormatKind.TYPE_III
-            else -> return AltFormat.Unsupported(UnsupportedCodes.formatType(formatType))
+    private fun mergeGeneral(old: AsGeneral?, new: AsGeneral): AsGeneral = when {
+        old is AsGeneral.Uac1 && new is AsGeneral.Uac1 ->
+            new.copy(delay = new.delay ?: old.delay, formatTag = new.formatTag ?: old.formatTag)
+        old is AsGeneral.Uac2 && new is AsGeneral.Uac2 -> new.copy(
+            controls = new.controls ?: old.controls,
+            formatType = new.formatType ?: old.formatType,
+            bmFormats = new.bmFormats ?: old.bmFormats,
+            channels = new.channels ?: old.channels,
+            channelConfig = new.channelConfig ?: old.channelConfig,
+        )
+        else -> new
+    }
+
+    /**
+     * Every `bFormatType` is read with the Type I layout, and the alt's format fields accumulate
+     * across its FORMAT_TYPE descriptors.
+     *
+     * UAC1 (Format Type I, Table 2-1 of the Data Formats release): 8 bytes hold `bFormatType`, the
+     * channel count (1..16), the subframe size (1..8), the bit resolution (8..32) and the rate count;
+     * `bFormatType` is kept even when a later field is out of range, and the three fields are kept
+     * only when all three are in range. A count of 0 is a continuous range, read when the
+     * descriptor has 14 bytes. A discrete list adds every complete 3-byte rate that fits in the
+     * descriptor and lies in 8000..6000000 Hz.
+     *
+     * UAC2 (Table 2-2): 6 bytes hold `bFormatType`, the subslot size (1..8) and the bit resolution
+     * (8..32), each kept as read until a check fails. The channel count is the last AS_GENERAL
+     * `bNrChannels` in 1..16 seen earlier in the alt, otherwise 2 with `channelsAssumed` set when
+     * none was known.
+     */
+    private fun parseFormat(current: AltBuilder, offset: Int, length: Int) {
+        current.formatSeen = true
+        if (current.version == UacVersion.UAC2) {
+            if (length < 6) {
+                current.formatRejected = UnsupportedCodes.FORMAT_TRUNCATED
+                return
+            }
+            current.formatType = raw.u8(offset + 3)
+            current.subslot = raw.u8(offset + 4)
+            current.bits = raw.u8(offset + 5)
+            if (current.subslot !in 1..8 || current.bits !in 8..32) {
+                current.formatRejected = UnsupportedCodes.FORMAT_FIELD_OUT_OF_RANGE
+                return
+            }
+            if (current.channelHint in 1..16) {
+                current.channels = current.channelHint
+            } else if (current.channels == 0) {
+                current.channels = ASSUMED_CHANNELS
+                current.channelsAssumed = true
+            }
+            return
         }
-        val rawData = (general as? AsGeneral.Uac2)?.rawData ?: false
-        if (version == UacVersion.UAC2) {
-            if (length < 6) return AltFormat.Unsupported(UnsupportedCodes.FORMAT_TRUNCATED)
-            val subslot = raw.u8(offset + 4)
-            val bits = raw.u8(offset + 5)
-            if (subslot !in 1..8 || bits !in 8..32) return AltFormat.Unsupported(UnsupportedCodes.FORMAT_FIELD_OUT_OF_RANGE)
-            val channels = (general as? AsGeneral.Uac2)?.channels?.takeIf { it > 0 }
-            return AltFormat.Typed(kind, channels, subslot, bits, rates = null, rawData = rawData)
+        if (length < 8) {
+            current.formatRejected = UnsupportedCodes.FORMAT_TRUNCATED
+            return
         }
-        if (length < 8) return AltFormat.Unsupported(UnsupportedCodes.FORMAT_TRUNCATED)
+        current.formatType = raw.u8(offset + 3)
         val channels = raw.u8(offset + 4)
         val subslot = raw.u8(offset + 5)
         val bits = raw.u8(offset + 6)
-        val count = raw.u8(offset + 7)
         if (channels !in 1..16 || subslot !in 1..8 || bits !in 8..32) {
-            return AltFormat.Unsupported(UnsupportedCodes.FORMAT_FIELD_OUT_OF_RANGE)
+            current.formatRejected = UnsupportedCodes.FORMAT_FIELD_OUT_OF_RANGE
+            return
         }
-        val rates: SampleRates = if (count == 0) {
-            if (length < 14) return AltFormat.Unsupported(UnsupportedCodes.FORMAT_TRUNCATED)
-            SampleRates.Continuous(raw.u24(offset + 8), raw.u24(offset + 11))
+        current.channels = channels
+        current.subslot = subslot
+        current.bits = bits
+        val count = raw.u8(offset + 7)
+        if (count == 0) {
+            if (length >= 14) current.continuous = raw.u24(offset + 8) to raw.u24(offset + 11)
         } else {
-            if (length < 8 + 3 * count) return AltFormat.Unsupported(UnsupportedCodes.FORMAT_TRUNCATED)
-            val listed = (0 until count).map { raw.u24(offset + 8 + 3 * it) }.filter { it != 0 }
-            if (listed.isEmpty()) return AltFormat.Unsupported(UnsupportedCodes.FORMAT_FIELD_OUT_OF_RANGE)
-            SampleRates.Discrete(listed)
+            for (i in 0 until count) {
+                val at = offset + 8 + 3 * i
+                if (at + 3 > offset + length) break
+                val rate = raw.u24(at)
+                if (rate in RATE_BAND) current.discreteRates.add(rate)
+            }
         }
-        return AltFormat.Typed(kind, channels, subslot, bits, rates, rawData)
+    }
+
+    private fun formatOf(builder: AltBuilder, general: AsGeneral?): AltFormat? {
+        if (!builder.formatSeen) return null
+        if (builder.formatType == 0 && builder.subslot == 0 && builder.bits == 0 && builder.channels == 0) {
+            return AltFormat.Unsupported(builder.formatRejected ?: UnsupportedCodes.FORMAT_TRUNCATED)
+        }
+        // bmFormats bit 31 makes the alt raw data wherever AS_GENERAL sits in it.
+        val rawBit = (general as? AsGeneral.Uac2)?.rawData ?: false
+        val formatType = if (rawBit) FORMAT_TYPE_RAW_DATA else builder.formatType
+        val rates: SampleRates? = if (builder.version == UacVersion.UAC2) {
+            null
+        } else {
+            SampleRates(builder.discreteRates.toList(), builder.continuous?.let { (min, max) -> min..max })
+        }
+        return AltFormat.Typed(
+            formatType = formatType,
+            channels = builder.channels,
+            channelsAssumed = builder.channelsAssumed,
+            subslotBytes = builder.subslot,
+            bitResolution = builder.bits,
+            rates = rates,
+            rawData = formatType == FORMAT_TYPE_RAW_DATA,
+        )
     }
 
     // ---- assembly -----------------------------------------------------------------------------
 
     private fun build(): UacConfiguration {
-        val result = mutableListOf<AudioFunction>()
-        for (function in functions) {
-            val version = function.version
-            if (version == null) {
-                unsupported.add(UnsupportedInterface(function.controlInterface, UnsupportedCodes.ADC_VERSION))
-                continue
-            }
-            result.add(
-                AudioFunction(
-                    controlInterface = function.controlInterface,
-                    version = version,
-                    bcdAdc = function.bcdAdc ?: 0,
-                    entities = function.entities.toList(),
-                    streams = markSiblingImplicitFeedback(
-                        version,
-                        function.streams.map { (number, alts) ->
-                            StreamInterface(number, alts.map { finish(it, version) })
-                        },
-                    ),
-                ),
+        val result = if (!controlParsed && !anything) {
+            null
+        } else {
+            AudioFunction(
+                controlInterface = function.controlInterface,
+                version = function.version,
+                bcdAdc = function.bcdAdc ?: 0,
+                entities = function.entities.toList(),
+                streams = function.streams.map { (number, alts) -> StreamInterface(number, alts.map(::finish)) },
             )
         }
-        return UacConfiguration(device, result, unsupported.toList(), hasFurther)
+        return UacConfiguration(device, result)
     }
 
-    private fun finish(builder: AltBuilder, version: UacVersion): StreamAlt {
-        val format: AltFormat? = when {
-            builder.generalTruncated -> AltFormat.Unsupported(UnsupportedCodes.AS_GENERAL_TRUNCATED)
-            builder.formatOffset >= 0 -> parseFormat(version, builder.general, builder.formatOffset, builder.formatLength)
-            else -> null
-        }
-        // The class-specific endpoint descriptor belongs to the data endpoint, found where the
-        // driver looks: after the first endpoint, else after the second, else before the first.
-        val classSpecific = builder.classEndpointAfter[1]
-            ?: builder.classEndpointAfter[2]?.takeIf { builder.endpoints.size >= 2 }
-            ?: builder.classEndpointAfter[0]
-        val endpoints = builder.endpoints.mapIndexed { index, endpoint ->
-            if (index == 0) endpoint.copy(classSpecific = classSpecific) else endpoint
+    private fun finish(builder: AltBuilder): StreamAlt {
+        val general = builder.general
+        val format = formatOf(builder, general)
+        // The endpoints of the last appearance with a playback data endpoint; failing that, the last
+        // appearance that has any.
+        val chosen = builder.groups.lastOrNull { group -> group.any { it.isIsochronous && !it.isIn && it.usageType != Endpoint.USAGE_FEEDBACK } }
+            ?: builder.groups.lastOrNull { it.isNotEmpty() }
+            ?: emptyList()
+        var path = EndpointPairing.resolve(chosen, builder.synchAddress)
+        var endpoints = chosen.toList()
+        val classEndpoint = builder.classEndpoint
+        if (path is EndpointPath.Streaming && classEndpoint != null) {
+            val data = path.data
+            val withClass = data.copy(classSpecific = classEndpoint)
+            endpoints = endpoints.map { if (it === data) withClass else it }
+            path = path.copy(data = withClass)
         }
         return StreamAlt(
             altSetting = builder.altSetting,
-            terminalLink = builder.general?.terminalLink,
-            general = builder.general,
+            terminalLink = general?.terminalLink,
+            general = general,
             format = format,
             endpoints = endpoints,
-            path = EndpointPairing.resolve(version, endpoints),
+            path = path,
         )
     }
-
-    /**
-     * An asynchronous UAC2 playback alt with a single endpoint takes its feedback from the
-     * isochronous IN endpoint of the next interface's alt of the same number when that endpoint
-     * declares usage type 10 (`sound/usb/implicit.c` lines 112-131 and 326-335). The library does
-     * not support implicit feedback, so such an alt reports it instead of "asynchronous without
-     * feedback".
-     */
-    private fun markSiblingImplicitFeedback(version: UacVersion, streams: List<StreamInterface>): List<StreamInterface> {
-        if (version != UacVersion.UAC2) return streams
-        fun sibling(interfaceNumber: Int, altSetting: Int): Endpoint? =
-            streams.firstOrNull { it.interfaceNumber == interfaceNumber + 1 }
-                ?.alts?.firstOrNull { it.altSetting == altSetting }
-                ?.endpoints?.firstOrNull()
-        return streams.map { stream ->
-            stream.copy(
-                alts = stream.alts.map { alt ->
-                    val path = alt.path
-                    val other = if (path is EndpointPath.Streaming && path.direction == StreamDirection.PLAYBACK &&
-                        AltFlag.AsyncWithoutFeedback in path.flags && alt.endpoints.size == 1
-                    ) {
-                        sibling(stream.interfaceNumber, alt.altSetting)
-                    } else {
-                        null
-                    }
-                    if (path is EndpointPath.Streaming && other != null && other.isIsochronous && other.isIn &&
-                        other.usageType == Endpoint.USAGE_IMPLICIT_FEEDBACK
-                    ) {
-                        alt.copy(
-                            path = path.copy(
-                                feedback = Feedback.Unsupported(UnsupportedCodes.IMPLICIT_FEEDBACK),
-                                flags = path.flags - AltFlag.AsyncWithoutFeedback,
-                            ),
-                        )
-                    } else {
-                        alt
-                    }
-                },
-            )
-        }
-    }
 }
+
+private const val NO_CONTROL_INTERFACE = -1
+private const val ASSUMED_CHANNELS = 2
+private const val FORMAT_TYPE_RAW_DATA = 0x06
+private val RATE_BAND = 8_000..6_000_000
 
 /** The two-bit control field: `01` read only, `11` host programmable; `00` and `10` are absent. */
 internal fun presence(bits: Int): ControlPresence = when (bits and 0x03) {

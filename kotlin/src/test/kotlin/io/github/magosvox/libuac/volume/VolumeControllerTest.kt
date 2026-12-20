@@ -30,7 +30,7 @@ import org.junit.Test
  * (Feature Unit controls; Table 5-5 RANGE block, selector 2 = volume), USB Audio 1.0 §5.2.2.4
  * (GET_MIN 0x82, GET_MAX 0x83, GET_RES 0x84). Values are signed 1/256 dB words.
  *
- * Tests marked "Reference behaviour" assert the behaviour of the player this code was extracted from.
+ * Tests marked "Fallback" assert that a per-channel unit falls back to channel 1 when channel 2 cannot be read.
  */
 class VolumeControllerTest {
 
@@ -121,7 +121,7 @@ class VolumeControllerTest {
     }
 
     @Test
-    fun `Reference behaviour - UAC2 per-channel sub-step intersection falls back to channel 1, not degenerate`() {
+    fun `Fallback - UAC2 per-channel sub-step intersection falls back to channel 1, not degenerate`() {
         val port = device(true, mapOf(1 to Range(-2560, 0, 128), 2 to Range(-96, 2560, 128)))
         val result = controller(port, true).classify(unit(true, false, true, true))
         assertEquals(VolumeCapability.PER_CHANNEL, result.capability)
@@ -129,7 +129,7 @@ class VolumeControllerTest {
     }
 
     @Test
-    fun `Reference behaviour - UAC2 per-channel with channel 2 stalled falls back to channel 1`() {
+    fun `Fallback - UAC2 per-channel with channel 2 stalled falls back to channel 1`() {
         val port = device(true, mapOf(1 to sixty))
         val result = controller(port, true).classify(unit(true, false, true, true))
         assertEquals(VolumeCapability.PER_CHANNEL, result.capability)
@@ -137,7 +137,7 @@ class VolumeControllerTest {
     }
 
     @Test
-    fun `Reference behaviour - UAC1 per-channel with channel 2 stalled falls back to channel 1`() {
+    fun `Fallback - UAC1 per-channel with channel 2 stalled falls back to channel 1`() {
         val port = device(false, mapOf(1 to sixty))
         val result = controller(port, false).classify(unit(false, false, true, true))
         assertEquals(VolumeCapability.PER_CHANNEL, result.capability)
@@ -261,29 +261,44 @@ class VolumeControllerTest {
     }
 
     @Test
-    fun `UAC1 a failed GET_RES alone reads as a resolution of one 256th of a dB`() {
+    fun `UAC1 a short answer to GET_RES fails the whole read, with no substitute resolution`() {
+        // a short answer to any of MIN/MAX/RES fails the read
         val port = FakePort(responder = { t, buffer ->
             when (t.request) {
-                0x82 -> reply(buffer, 0x00, 0xC4) // -60 dB
+                0x82 -> reply(buffer, 0x00, 0xC4)
+                0x83 -> reply(buffer, 0x00, 0x00)
+                0x84 -> reply(buffer, 0x01)
+                else -> -1
+            }
+        })
+        val result = controller(port, false).classify(unit(false, true, false, false))
+        assertEquals(VolumeCapability.DEGENERATE, result.capability)
+        assertEquals(ControlOutcome.TransferFailed(1), result.outcome)
+        assertEquals(3, port.transfers.size)
+    }
+
+    @Test
+    fun `UAC1 a stalled GET_RES fails the whole read`() {
+        val port = FakePort(responder = { t, buffer ->
+            when (t.request) {
+                0x82 -> reply(buffer, 0x00, 0xC4)
                 0x83 -> reply(buffer, 0x00, 0x00)
                 else -> -1
             }
         })
         val result = controller(port, false).classify(unit(false, true, false, false))
-        assertEquals(VolumeCapability.MASTER, result.capability)
-        assertEquals(1f / 256f, result.range!!.resDb, 1e-7f)
-        assertEquals(-60f, result.range!!.usableMinDb, 1e-6f)
-        assertEquals(3, port.transfers.size)
+        assertEquals(VolumeCapability.DEGENERATE, result.capability)
+        assertTrue(result.outcome is ControlOutcome.TransferFailed)
+        assertNull(result.range)
     }
 
     @Test
-    fun `a resolution of zero reads as one 256th of a dB on both versions`() {
+    fun `a resolution of zero rejects the range on both versions`() {
         for (uac2 in listOf(true, false)) {
             val port = device(uac2, mapOf(0 to Range(-15360, 0, 0)))
-            val range = controller(port, uac2).classify(unit(uac2, true, false, false)).range!!
-            assertEquals(1f / 256f, range.resDb, 1e-7f)
-            assertEquals(-60f, range.usableMinDb, 1e-6f)
-            assertEquals(0f, range.maxDb, 1e-6f)
+            val result = controller(port, uac2).classify(unit(uac2, true, false, false))
+            assertEquals(VolumeCapability.DEGENERATE, result.capability)
+            assertNull(result.range)
         }
     }
 
@@ -317,7 +332,7 @@ class VolumeControllerTest {
             Desc.inputTerminal2(1, 10), Desc.featureUnit2(fu, 1, listOf(Desc.pair(1, 3), 0, 0)),
             Desc.outputTerminal2(3, 0x0301, fu, 10),
         )
-        val function = parseConfiguration(raw).functions.single()
+        val function = parseConfiguration(raw).function!!
         val unit = function.entity(fu) as FeatureUnit
         val port = device(true, mapOf(0 to sixty))
         assertEquals(VolumeCapability.MASTER, VolumeController(port.session(), function.version, function.controlInterface).classify(unit).capability)
@@ -388,63 +403,29 @@ class VolumeControllerTest {
     }
 
     @Test
-    fun `getVolumeDb uses GET_CUR 0x81 on UAC1 and CUR 0x01 on UAC2 and decodes the word`() {
-        for ((uac2, code) in listOf(true to 0x01, false to 0x81)) {
-            val port = FakePort(responder = { _, buffer -> reply(buffer, 0x00, 0xEC) })
-            assertEquals(ControlOutcome.Answered(-20f, 2), controller(port, uac2).getVolumeDb(fu, 1))
-            val t = port.transfers.single()
-            assertEquals(listOf(0xA1, code, 0x0201, (fu shl 8) or ac, 2), listOf(t.requestType, t.request, t.value, t.index, t.length))
-        }
-    }
-
-    @Test
-    fun `getVolumeDb reads the silence word as the lowest representable value`() {
-        val port = FakePort(responder = { _, buffer -> reply(buffer, 0x00, 0x80) })
-        assertEquals(-128f, (controller(port, true).getVolumeDb(fu, 0) as ControlOutcome.Answered).value, 0f)
-    }
-
-    @Test
-    fun `getVolumeDb with a one-byte answer or a stall is a transfer failure`() {
-        val short = FakePort(responder = { _, buffer -> reply(buffer, 0x00) })
-        assertEquals(ControlOutcome.TransferFailed(1), controller(short, true).getVolumeDb(fu, 0))
-        val stalled = FakePort(responder = { _, _ -> -1 })
-        assertEquals(ControlOutcome.TransferFailed(-1), controller(stalled, true).getVolumeDb(fu, 0))
-    }
-
-    // ---- mute ----
-
-    @Test
-    fun `setMute sends one byte to selector 1 of the unit`() {
-        val port = FakePort(responder = { t, _ -> t.length })
-        assertEquals(ControlOutcome.Answered(true, 1), controller(port, true).setMute(fu, 0, true))
-        val t = port.transfers.single()
-        assertEquals(listOf(0x21, 0x01, 0x0100, (fu shl 8) or ac, 1, 250), listOf(t.requestType, t.request, t.value, t.index, t.length, t.timeoutMs))
-        assertEquals(listOf(1), t.data)
-        val off = FakePort(responder = { t2, _ -> t2.length })
-        controller(off, true).setMute(fu, 2, false)
-        assertEquals(listOf(0), off.transfers.single().data)
-        assertEquals(0x0102, off.transfers.single().value)
-    }
-
-    @Test
-    fun `getMute reads any nonzero byte as muted`() {
-        for ((byte, muted) in listOf(0 to false, 1 to true, 0xFF to true)) {
-            val port = FakePort(responder = { _, buffer -> reply(buffer, byte) })
-            assertEquals(ControlOutcome.Answered(muted, 1), controller(port, false).getMute(fu, 0))
-            assertEquals(0x81, port.transfers.single().request)
-        }
-        assertEquals(ControlOutcome.TransferFailed(-1), controller(FakePort(responder = { _, _ -> -1 }), true).getMute(fu, 0))
-        assertEquals(ControlOutcome.TransferFailed(0), controller(FakePort(responder = { _, _ -> 0 }), true).getMute(fu, 0))
-    }
-
-    @Test
-    fun `mute and volume never interleave on one session`() {
+    fun `two volume sets are two separate claim brackets`() {
         val port = FakePort(responder = { t, _ -> t.length })
         val controller = controller(port, true)
-        controller.setMute(fu, 0, true)
         controller.setVolumeDb(fu, 0, -10f, range)
-        assertEquals(listOf("claim($ac,force=true)", "xfer(0x21,0x1,0x100,0x501)", "release($ac)"),
-            port.events.take(3))
-        assertNotNull(port.events.getOrNull(5))
+        controller.setVolumeDb(fu, 0, -20f, range)
+        assertEquals(listOf("claim($ac,force=true)", "xfer", "release($ac)", "claim($ac,force=true)", "xfer", "release($ac)"),
+            port.events.map { if (it.startsWith("xfer")) "xfer" else it })
+    }
+
+    @Test
+    fun `setVolumeDb with no range clamps to minus 60 to 0 dB and does not snap`() {
+        val port = FakePort(responder = { t, _ -> t.length })
+        val controller = controller(port, true)
+        assertEquals(ControlOutcome.Answered(-60f, 2), controller.setVolumeDb(fu, 0, -99f, null))
+        assertEquals(ControlOutcome.Answered(0f, 2), controller.setVolumeDb(fu, 0, 7f, null))
+        assertEquals(ControlOutcome.Answered(-12.34f, 2).value, (controller.setVolumeDb(fu, 0, -12.34f, null) as ControlOutcome.Answered).value, 1e-2f)
+    }
+
+    @Test
+    fun `setVolumeDb under a ceiling snaps down to the last grid point at or below it`() {
+        val port = FakePort(responder = { t, _ -> t.length })
+        val range = VolumeRange(-60f, 0f, 0.5f)
+        val result = controller(port, true).setVolumeDb(fu, 0, -3f, range, ceilingDb = -10.2f) as ControlOutcome.Answered
+        assertEquals(-10.5f, result.value, 1e-4f)
     }
 }

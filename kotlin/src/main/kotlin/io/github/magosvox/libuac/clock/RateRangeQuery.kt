@@ -28,11 +28,57 @@ public sealed interface RateRange {
     public data class Unknown(public val outcome: ControlOutcome.Failure) : RateRange
 }
 
+/** The rates tried when the device's range cannot be read. */
+public val FALLBACK_PROBE_RATES: List<Int> = listOf(
+    44100, 48000, 88200, 96000, 176400, 192000,
+    352800, 384000, 705600, 768000,
+    1411200, 1536000,
+)
+
+/** The rates a descriptor or range may supply: anything outside is not admitted. */
+public val RATE_ADMISSION_HZ: IntRange = 8_000..6_000_000
+
+/** Most rates one stepped sub-range expands to. */
+private const val MAX_RATES_PER_SUB_RANGE = 64
+
+/**
+ * The set of sampling rates this answer admits. [RateRange.Unknown] admits [FALLBACK_PROBE_RATES].
+ * For [RateRange.Ranges], a sub-range whose minimum or maximum lies outside [RATE_ADMISSION_HZ], or
+ * whose minimum is above its maximum, adds nothing; a sub-range with a step of 1 or more adds
+ * `min, min + step, ...` up to its maximum, at most 64 rates; a sub-range with no step adds its
+ * minimum and its maximum.
+ */
+public fun RateRange.admittedRates(): Set<Int> = when (this) {
+    is RateRange.Unknown -> FALLBACK_PROBE_RATES.toSet()
+    is RateRange.Ranges -> buildSet {
+        for (sub in subRanges) {
+            if (sub.minHz !in RATE_ADMISSION_HZ.first.toLong()..RATE_ADMISSION_HZ.last.toLong()) continue
+            if (sub.maxHz !in RATE_ADMISSION_HZ.first.toLong()..RATE_ADMISSION_HZ.last.toLong()) continue
+            if (sub.minHz > sub.maxHz) continue
+            val min = sub.minHz.toInt()
+            val max = sub.maxHz.toInt()
+            if (sub.resHz in 1..Int.MAX_VALUE.toLong()) {
+                var rate = min.toLong()
+                var count = 0
+                while (rate <= max && count < MAX_RATES_PER_SUB_RANGE) {
+                    add(rate.toInt())
+                    rate += sub.resHz
+                    count++
+                }
+            } else {
+                add(min)
+                if (max != min) add(max)
+            }
+        }
+    }
+}
+
 /**
  * Reads a UAC2 clock source's sampling frequency range with a Sampling Frequency Control RANGE
  * request (UAC2 §5.2.5.1.1 Clock Source Control, Table 5-7, four-byte RANGE parameter block).
  *
- * The device's ranges are returned as they come: no rate is filtered, expanded or substituted.
+ * A complete answer is returned as read, whatever its sub-ranges hold; [RateRange.admittedRates]
+ * is where rates are filtered and expanded.
  */
 internal object RateRangeQuery {
     /** The Sampling Frequency Control selector. */
@@ -81,11 +127,6 @@ internal object RateRangeQuery {
             val ranges = (0 until count).map { i ->
                 val base = 2 + i * 12
                 RateSubRange(buffer.u32(base), buffer.u32(base + 4), buffer.u32(base + 8))
-            }
-            // A sub-range whose minimum is above its maximum, or whose maximum is 0 Hz, is not a
-            // range of rates; the whole answer is refused rather than trimmed.
-            ranges.firstOrNull { it.minHz > it.maxHz || it.maxHz == 0L }?.let {
-                return@bracket RateRange.Unknown(ControlOutcome.ResponseRejected(received, "implausible sub-range $it"))
             }
             RateRange.Ranges(ranges)
         }

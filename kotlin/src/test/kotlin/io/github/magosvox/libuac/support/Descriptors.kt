@@ -196,8 +196,8 @@ internal object Desc {
         )
 
     /** UAC1 Format Type I with a continuous range (`uac_format_type_i_continuous_descriptor`, audio.h lines 510-523; format.c lines 207-262): bSamFreqType 0, 14 bytes. */
-    fun format1Continuous(minHz: Int, maxHz: Int, channels: Int = 2, subframe: Int = 2, bits: Int = 16): ByteArray =
-        d(intArrayOf(14, 0x24, 0x02, 1, channels, subframe, bits, 0), le24(minHz), le24(maxHz))
+    fun format1Continuous(minHz: Int, maxHz: Int, channels: Int = 2, subframe: Int = 2, bits: Int = 16, formatType: Int = 1): ByteArray =
+        d(intArrayOf(14, 0x24, 0x02, formatType, channels, subframe, bits, 0), le24(minHz), le24(maxHz))
 
     /** UAC1 Format Type II (a type the library reports and does not read; 9+3n bytes): wMaxBitRate, wSamplesPerFrame, bSamFreqType, one rate. */
     fun format1TypeII(): ByteArray =

@@ -110,22 +110,27 @@ class RateRangeQueryTest {
         assertTrue((query(port) as RateRange.Unknown).outcome is ControlOutcome.ResponseRejected)
     }
 
+    // reference: DescriptorScanner.kt:1677-1687, every sub-range of a complete answer is kept as read
+
     @Test
-    fun `a minimum above its maximum rejects the whole answer`() {
+    fun `a minimum above its maximum is returned as read`() {
         val port = device(block(Triple(48_000L, 44_100L, 0L)))
-        assertTrue((query(port) as RateRange.Unknown).outcome is ControlOutcome.ResponseRejected)
+        assertEquals(RateRange.Ranges(listOf(RateSubRange(48_000, 44_100, 0))), query(port))
     }
 
     @Test
-    fun `a maximum of zero rejects the whole answer`() {
+    fun `a maximum of zero is returned as read`() {
         val port = device(block(Triple(0L, 0L, 0L)))
-        assertTrue((query(port) as RateRange.Unknown).outcome is ControlOutcome.ResponseRejected)
+        assertEquals(RateRange.Ranges(listOf(RateSubRange(0, 0, 0))), query(port))
     }
 
     @Test
-    fun `a good sub-range beside a bad one is not trimmed`() {
+    fun `a good sub-range beside a bad one keeps both, in order`() {
         val port = device(block(Triple(44_100L, 44_100L, 0L), Triple(96_000L, 48_000L, 0L)))
-        assertTrue(query(port) is RateRange.Unknown)
+        assertEquals(
+            RateRange.Ranges(listOf(RateSubRange(44_100, 44_100, 0), RateSubRange(96_000, 48_000, 0))),
+            query(port),
+        )
     }
 
     @Test

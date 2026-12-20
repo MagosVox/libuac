@@ -13,7 +13,7 @@ import io.github.magosvox.libuac.port.PortSession
 /**
  * What was observed after a UAC1 endpoint was asked for a sampling frequency, and the verdict.
  *
- * USB Audio 1.0 §5.2.3.2.3.1 (Table 5-58): a device that cannot honour the requested rate rounds
+ * USB Audio 1.0 §5.2.3.2.3.1 (Table 5-58): a device that cannot honor the requested rate rounds
  * it to the nearest rate it supports and reports the rounded setting when queried with GET_CUR.
  * That readback is the only report of the accepted value the specification defines for this
  * control; a SET_CUR that transferred its three bytes says only that the request arrived.

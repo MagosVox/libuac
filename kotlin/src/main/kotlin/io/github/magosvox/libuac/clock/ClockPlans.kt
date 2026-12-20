@@ -16,9 +16,8 @@ public sealed interface ClockPlan {
 }
 
 /**
- * A UAC2 stream: the rate is set on the clock source behind the stream's terminal. The clock
- * path is resolved from [function] and [terminalLink] when the configurator runs, because the
- * active input pin of a selector is read from the device then.
+ * A UAC2 stream: the rate is set on the clock source behind the stream's terminal, reached by the
+ * first-pin path from [function] and [terminalLink] (see `Uac2ClockConfigurator`).
  */
 public data class Uac2ClockPlan(
     public val function: AudioFunction,

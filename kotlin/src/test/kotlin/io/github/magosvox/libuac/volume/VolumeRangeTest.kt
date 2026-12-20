@@ -37,8 +37,16 @@ class VolumeRangeTest {
     }
 
     @Test
-    fun `a zero resolution reads as one 256th of a dB`() {
-        assertEquals(VolumeRange(-60f, 0f, 1f / 256f), VolumeRange.fromRaw(-15360, 0, 0))
+    fun `a zero resolution is rejected, with no substitute of one step`() {
+        // res = rawRes.toShort(), rejected when <= 0
+        assertNull(VolumeRange.fromRaw(-15360, 0, 0))
+    }
+
+    @Test
+    fun `a resolution word with the sign bit set reads negative and is rejected`() {
+        assertNull(VolumeRange.fromRaw(-15360, 0, 0x8000))
+        assertNull(VolumeRange.fromRaw(-15360, 0, 0xFF00))
+        assertEquals(1f / 256f, VolumeRange.fromRaw(-15360, 0, 1)!!.resDb, 1e-7f)
     }
 
     @Test

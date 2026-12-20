@@ -24,12 +24,12 @@ class FeatureUnitTest {
 
     private fun uac1Unit(controlSize: Int, perChannel: List<Long>): FeatureUnit {
         val raw = Desc.blob(Desc.acInterface(0), Desc.acHeader1(listOf(1)), Desc.featureUnit1(2, 1, controlSize, perChannel))
-        return parseConfiguration(raw).functions.single().entity(2) as FeatureUnit
+        return parseConfiguration(raw).function!!.entity(2) as FeatureUnit
     }
 
     private fun uac2Unit(perChannel: List<Long>): FeatureUnit {
         val raw = Desc.blob(Desc.acInterface(0, 0x20), Desc.acHeader2(), Desc.featureUnit2(2, 1, perChannel))
-        return parseConfiguration(raw).functions.single().entity(2) as FeatureUnit
+        return parseConfiguration(raw).function!!.entity(2) as FeatureUnit
     }
 
     @Test
@@ -97,15 +97,28 @@ class FeatureUnitTest {
     }
 
     @Test
-    fun `a length that is not a multiple of the control size drops the remainder`() {
+    fun `a length that does not divide into whole control runs is no Feature Unit`() {
+        // reference: FeatureUnitParser.kt:86-90 and 166-168
         val uac1 = Desc.featureUnit1(2, 1, 2, listOf(0x0003L, 0x0002L, 0x0002L))
         val padded1 = (uac1 + Desc.bytes(0)).also { it[0] = (uac1.size + 1).toByte() }
-        val unit1 = parseConfiguration(Desc.blob(Desc.acInterface(0), Desc.acHeader1(listOf(1)), padded1)).functions.single().entity(2) as FeatureUnit
-        assertEquals(3, unit1.channels.size)
+        val head1 = Desc.blob(Desc.acInterface(0), Desc.acHeader1(listOf(1)))
+        assertNull(parseConfiguration(head1 + padded1).function!!.entity(2))
+        assertTrue(parseConfiguration(head1 + uac1).function!!.entity(2) is FeatureUnit)
         val uac2 = Desc.featureUnit2(2, 1, listOf(Desc.pair(1, 3), 0L, 0L))
         val padded2 = (uac2 + Desc.bytes(0, 0)).also { it[0] = (uac2.size + 2).toByte() }
-        val unit2 = parseConfiguration(Desc.blob(Desc.acInterface(0, 0x20), Desc.acHeader2(), padded2)).functions.single().entity(2) as FeatureUnit
-        assertEquals(3, unit2.channels.size)
+        val head2 = Desc.blob(Desc.acInterface(0, 0x20), Desc.acHeader2())
+        assertNull(parseConfiguration(head2 + padded2).function!!.entity(2))
+        assertTrue(parseConfiguration(head2 + uac2).function!!.entity(2) is FeatureUnit)
+    }
+
+    @Test
+    fun `a UAC1 Feature Unit needs at least one whole control run, a UAC2 one at least 10 bytes`() {
+        val head1 = Desc.blob(Desc.acInterface(0), Desc.acHeader1(listOf(1)))
+        val none = Desc.featureUnit1(2, 1, 1, emptyList())
+        assertNull(parseConfiguration(head1 + none).function!!.entity(2))
+        val head2 = Desc.blob(Desc.acInterface(0, 0x20), Desc.acHeader2())
+        val short = Desc.featureUnit2(2, 1, emptyList())
+        assertNull(parseConfiguration(head2 + short).function!!.entity(2))
     }
 
     @Test
@@ -129,23 +142,91 @@ class FeatureUnitTest {
     )
 
     @Test
-    fun `a composite device resolves each stream to the Feature Unit of its own function`() {
-        // Both functions reuse the identifiers 1, 2 and 3; function A's unit has volume, B's only mute.
+    fun `a composite device is one function, the first AudioControl interface, and its unit is the first function's`() {
+        // reference: DescriptorScanner.kt:701-713,736. Both functions reuse the identifiers 1, 2 and 3.
         val raw = Desc.blob(uac1Function(0, 1, 1, fuVolume = true), uac1Function(2, 3, 1, fuVolume = false))
-        val config = parseConfiguration(raw)
-        assertEquals(2, config.functions.size)
-        val (a, b) = config.functions
-        val unitA = a.featureUnitsFor(a.alt(1, 1)!!.terminalLink!!).single()
-        val unitB = b.featureUnitsFor(b.alt(3, 1)!!.terminalLink!!).single()
-        assertTrue(FeatureUnitControl.VOLUME in unitA.channels[0].controls)
-        assertTrue(FeatureUnitControl.VOLUME !in unitB.channels[0].controls)
-        assertTrue(FeatureUnitControl.MUTE in unitB.channels[0].controls)
-        assertEquals(listOf(1), a.streams.map { it.interfaceNumber })
-        assertEquals(listOf(3), b.streams.map { it.interfaceNumber })
+        val function = parseConfiguration(raw).function!!
+        assertEquals(0, function.controlInterface)
+        assertEquals(listOf(1, 3), function.streams.map { it.interfaceNumber })
+        val unit = function.volumeFeatureUnit()!!
+        assertEquals(2, unit.id)
+        assertTrue(FeatureUnitControl.VOLUME in unit.channels[0].controls)
+        assertTrue(FeatureUnitControl.MUTE !in unit.channels[0].controls)
+    }
+
+    // ---- the volume unit: the first speaker Output Terminal's Feature Unit ----
+
+    @Test
+    fun `the volume unit is the Feature Unit at the source of the first speaker Output Terminal`() {
+        val raw = Desc.blob(
+            Desc.acInterface(0), Desc.acHeader1(listOf(1, 2)),
+            Desc.inputTerminal1(1), Desc.inputTerminal1(2),
+            Desc.featureUnit1(4, 1, 1, listOf(0x02, 0, 0)), Desc.featureUnit1(5, 2, 1, listOf(0x01, 0, 0)),
+            Desc.outputTerminal1(7, 0x0605, 5), Desc.outputTerminal1(6, 0x0301, 4),
+        )
+        assertEquals(4, parseConfiguration(raw).function!!.volumeFeatureUnit()!!.id)
     }
 
     @Test
-    fun `a composite UAC2 device groups streams by interface association`() {
+    fun `speaker terminal types are 0x03xx, nothing else counts`() {
+        for ((type, found) in listOf(0x0300 to true, 0x0301 to true, 0x03FF to true, 0x0201 to false, 0x0101 to false, 0x0402 to false, 0x0605 to false)) {
+            val raw = Desc.blob(
+                Desc.acInterface(0), Desc.acHeader1(listOf(1)),
+                Desc.inputTerminal1(1), Desc.featureUnit1(2, 1, 1, listOf(0x02, 0, 0)), Desc.outputTerminal1(3, type, 2),
+            )
+            assertEquals("type $type", found, parseConfiguration(raw).function!!.volumeFeatureUnit() != null)
+        }
+    }
+
+    @Test
+    fun `only the unit directly upstream of the terminal counts, never one past a selector or mixer`() {
+        val raw = Desc.blob(
+            Desc.acInterface(0), Desc.acHeader1(listOf(1)),
+            Desc.inputTerminal1(1),
+            Desc.featureUnit1(2, 1, 1, listOf(0x02, 0, 0)), Desc.selectorUnit1(3, listOf(2)),
+            Desc.outputTerminal1(5, 0x0301, 3),
+        )
+        assertNull(parseConfiguration(raw).function!!.volumeFeatureUnit())
+    }
+
+    @Test
+    fun `a Feature Unit that feeds another is not walked through, the one at the terminal is taken`() {
+        val raw = Desc.blob(
+            Desc.acInterface(0), Desc.acHeader1(listOf(1)),
+            Desc.inputTerminal1(1),
+            Desc.featureUnit1(2, 1, 1, listOf(0x02, 0, 0)), Desc.featureUnit1(4, 2, 1, listOf(0x01, 0, 0)),
+            Desc.outputTerminal1(5, 0x0301, 4),
+        )
+        assertEquals(4, parseConfiguration(raw).function!!.volumeFeatureUnit()!!.id)
+    }
+
+    @Test
+    fun `no speaker terminal, or one whose source is not a Feature Unit, gives no volume unit`() {
+        val capture = Desc.blob(
+            Desc.acInterface(0), Desc.acHeader1(listOf(1)),
+            Desc.inputTerminal1(1, type = 0x0201), Desc.featureUnit1(2, 1, 1, listOf(0x02, 0, 0)),
+            Desc.outputTerminal1(3, 0x0101, 2),
+        )
+        assertNull(parseConfiguration(capture).function!!.volumeFeatureUnit())
+        val direct = Desc.blob(Desc.acInterface(0), Desc.acHeader1(listOf(1)), Desc.inputTerminal1(1), Desc.outputTerminal1(3, 0x0301, 1))
+        assertNull(parseConfiguration(direct).function!!.volumeFeatureUnit())
+        assertNull(parseConfiguration(Desc.blob(Desc.acInterface(0), Desc.acHeader1(listOf(1)))).function!!.volumeFeatureUnit())
+    }
+
+    @Test(timeout = 5000)
+    fun `a source cycle between units terminates`() {
+        val raw = Desc.blob(
+            Desc.acInterface(0), Desc.acHeader1(listOf(1)),
+            Desc.inputTerminal1(1), Desc.featureUnit1(2, 3, 1, listOf(0x02, 0, 0)), Desc.featureUnit1(3, 2, 1, listOf(0x02, 0, 0)),
+            Desc.outputTerminal1(4, 0x0301, 2),
+        )
+        val function = parseConfiguration(raw).function!!
+        assertEquals(2, function.volumeFeatureUnit()!!.id)
+        assertNull(function.entity(99))
+    }
+
+    @Test
+    fun `the first AudioControl interface wins for UAC2 too`() {
         fun function(first: Int, fuId: Int, volume: Boolean) = Desc.blob(
             Desc.iad(first, 2, 0x20),
             Desc.acInterface(first, 0x20), Desc.acHeader2(), Desc.clockSource(10, 0x01, 0x00),
@@ -157,71 +238,9 @@ class FeatureUnitTest {
             Desc.endpoint7(0x01, Desc.ISO_ADAPTIVE_DATA, 200, 1),
         )
         val config = parseConfiguration(Desc.blob(function(0, 2, volume = true), function(2, 5, volume = false)))
-        val (a, b) = config.functions
-        assertEquals(1, a.streams.single().interfaceNumber)
-        assertEquals(3, b.streams.single().interfaceNumber)
-        assertTrue(FeatureUnitControl.VOLUME in a.featureUnitsFor(1).single().channels[0].controls)
-        assertEquals(5, b.featureUnitsFor(1).single().id)
-        assertTrue(FeatureUnitControl.VOLUME !in b.featureUnitsFor(1).single().channels[0].controls)
-    }
-
-    @Test
-    fun `two input terminals each feeding its own output resolve to their own units`() {
-        val raw = Desc.blob(
-            Desc.acInterface(0), Desc.acHeader1(listOf(1, 2)),
-            Desc.inputTerminal1(1), Desc.inputTerminal1(2),
-            Desc.featureUnit1(4, 1, 1, listOf(0x02, 0, 0)), Desc.featureUnit1(5, 2, 1, listOf(0x01, 0, 0)),
-            Desc.outputTerminal1(6, 0x0301, 4), Desc.outputTerminal1(7, 0x0605, 5),
-        )
-        val function = parseConfiguration(raw).functions.single()
-        assertEquals(listOf(4), function.featureUnitsFor(1).map { it.id })
-        assertEquals(listOf(5), function.featureUnitsFor(2).map { it.id })
-    }
-
-    @Test
-    fun `units in series are listed from the output side inward`() {
-        val raw = Desc.blob(
-            Desc.acInterface(0), Desc.acHeader1(listOf(1)),
-            Desc.inputTerminal1(1),
-            Desc.featureUnit1(2, 1, 1, listOf(0x02, 0, 0)), Desc.selectorUnit1(3, listOf(2)),
-            Desc.featureUnit1(4, 3, 1, listOf(0x01, 0, 0)),
-            Desc.outputTerminal1(5, 0x0301, 4),
-        )
-        val function = parseConfiguration(raw).functions.single()
-        assertEquals(listOf(4, 2), function.featureUnitsFor(1).map { it.id })
-    }
-
-    @Test
-    fun `a capture alt linked to an output terminal finds the units upstream of it`() {
-        val raw = Desc.blob(
-            Desc.acInterface(0), Desc.acHeader1(listOf(1)),
-            Desc.inputTerminal1(1, type = 0x0201), Desc.featureUnit1(2, 1, 1, listOf(0x02, 0, 0)),
-            Desc.outputTerminal1(3, 0x0101, 2),
-        )
-        val function = parseConfiguration(raw).functions.single()
-        assertEquals(listOf(2), function.featureUnitsFor(3).map { it.id })
-    }
-
-    @Test
-    fun `a terminal link that names nothing, or a non-terminal, finds no units`() {
-        val raw = Desc.blob(
-            Desc.acInterface(0), Desc.acHeader1(listOf(1)),
-            Desc.inputTerminal1(1), Desc.featureUnit1(2, 1, 1, listOf(0x02, 0, 0)), Desc.outputTerminal1(3, 0x0301, 2),
-        )
-        val function = parseConfiguration(raw).functions.single()
-        assertTrue(function.featureUnitsFor(99).isEmpty())
-        assertTrue(function.featureUnitsFor(2).isEmpty())
-    }
-
-    @Test(timeout = 5000)
-    fun `a source cycle terminates`() {
-        val raw = Desc.blob(
-            Desc.acInterface(0), Desc.acHeader1(listOf(1)),
-            Desc.inputTerminal1(1), Desc.featureUnit1(2, 3, 1, listOf(0x02, 0, 0)), Desc.featureUnit1(3, 2, 1, listOf(0x02, 0, 0)),
-            Desc.outputTerminal1(4, 0x0301, 2),
-        )
-        val function = parseConfiguration(raw).functions.single()
-        assertTrue(function.featureUnitsFor(1).isEmpty())
-        assertNull(function.entity(99))
+        val fn = config.function!!
+        assertEquals(listOf(1, 3), fn.streams.map { it.interfaceNumber })
+        assertEquals(2, fn.volumeFeatureUnit()!!.id)
+        assertTrue(FeatureUnitControl.VOLUME in fn.volumeFeatureUnit()!!.channels[0].controls)
     }
 }

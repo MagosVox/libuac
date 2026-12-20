@@ -28,13 +28,6 @@ public enum class VolumeCapability {
 
     /** The descriptor declares no usable Volume Control. */
     ABSENT,
-    ;
-
-    /** True for [MASTER], [PER_CHANNEL] and [BOTH]. */
-    internal val isUsable: Boolean get() = this == MASTER || this == PER_CHANNEL || this == BOTH
-
-    /** True when left and right can be set apart ([PER_CHANNEL] and [BOTH]). */
-    internal val supportsBalance: Boolean get() = this == PER_CHANNEL || this == BOTH
 }
 
 /**

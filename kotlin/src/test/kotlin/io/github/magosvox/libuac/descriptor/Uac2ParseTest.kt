@@ -8,6 +8,7 @@
 package io.github.magosvox.libuac.descriptor
 
 import io.github.magosvox.libuac.support.Desc
+import io.github.magosvox.libuac.support.altOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -52,7 +53,7 @@ class Uac2ParseTest {
         Desc.endpoint7(0x81, Desc.ISO_FEEDBACK, 4, 4),
     )
 
-    private fun parse(stream: ByteArray = stream()) = parseConfiguration(function(stream = stream)).functions.single()
+    private fun parse(stream: ByteArray = stream()) = parseConfiguration(function(stream = stream)).function!!
 
     @Test
     fun `the function is UAC2 with its bcdADC and AudioControl interface`() {
@@ -75,7 +76,7 @@ class Uac2ParseTest {
     fun `each clock type value maps to its type`() {
         val types = (0..3).map { attributes ->
             val raw = function(clockAttributes = attributes, clockControls = 0x00, stream = stream())
-            (parseConfiguration(raw).functions.single().entity(10) as ClockSource).type
+            (parseConfiguration(raw).function!!.entity(10) as ClockSource).type
         }
         assertEquals(
             listOf(ClockType.EXTERNAL, ClockType.INTERNAL_FIXED, ClockType.INTERNAL_VARIABLE, ClockType.INTERNAL_PROGRAMMABLE),
@@ -86,7 +87,7 @@ class Uac2ParseTest {
     @Test
     fun `fixed clock with the SOF bit clear and absent controls`() {
         val raw = function(clockAttributes = 0x01, clockControls = 0x00, stream = stream())
-        val clock = parseConfiguration(raw).functions.single().entity(10) as ClockSource
+        val clock = parseConfiguration(raw).function!!.entity(10) as ClockSource
         assertEquals(ClockType.INTERNAL_FIXED, clock.type)
         assertFalse(clock.syncedToSof)
         assertEquals(ControlPresence.ABSENT, clock.frequencyControl)
@@ -100,7 +101,7 @@ class Uac2ParseTest {
             Desc.clockSource(10, 0x01, 0x01), Desc.clockSource(11, 0x00, 0x00),
             Desc.clockSelector(12, listOf(11, 10), bmControls = 0x03),
         )
-        val selector = parseConfiguration(raw).functions.single().entity(12) as ClockSelector
+        val selector = parseConfiguration(raw).function!!.entity(12) as ClockSelector
         assertEquals(listOf(11, 10), selector.sourceIds)
         assertEquals(ControlPresence.HOST_PROGRAMMABLE, selector.selectorControl)
     }
@@ -112,7 +113,7 @@ class Uac2ParseTest {
             Desc.clockSource(10, 0x01, 0x00),
             Desc.clockMultiplier(13, source = 10, bmControls = 0b0111), // numerator 11, denominator 01
         )
-        val multiplier = parseConfiguration(raw).functions.single().entity(13) as ClockMultiplier
+        val multiplier = parseConfiguration(raw).function!!.entity(13) as ClockMultiplier
         assertEquals(10, multiplier.sourceId)
         assertEquals(ControlPresence.HOST_PROGRAMMABLE, multiplier.numeratorControl)
         assertEquals(ControlPresence.READ_ONLY, multiplier.denominatorControl)
@@ -129,7 +130,7 @@ class Uac2ParseTest {
 
     @Test
     fun `AS_GENERAL fields come from Table 4-27`() {
-        val general = parse().alt(1, 1)!!.general as AsGeneral.Uac2
+        val general = parse().altOf(1, 1)!!.general as AsGeneral.Uac2
         assertEquals(1, general.terminalLink)
         assertEquals(1, general.formatType)
         assertEquals(1L, general.bmFormats)
@@ -140,21 +141,21 @@ class Uac2ParseTest {
 
     @Test
     fun `bmFormats bit 31 is the raw data flag`() {
-        val alt = parse(stream(bmFormats = 0x8000_0000L)).alt(1, 1)!!
+        val alt = parse(stream(bmFormats = 0x8000_0000L)).altOf(1, 1)!!
         assertTrue((alt.general as AsGeneral.Uac2).rawData)
         assertTrue((alt.format as AltFormat.Typed).rawData)
     }
 
     @Test
     fun `bmFormats with bit 31 clear and PCM bit set is not raw data`() {
-        val alt = parse(stream(bmFormats = 0x7FFF_FFFFL)).alt(1, 1)!!
+        val alt = parse(stream(bmFormats = 0x7FFF_FFFFL)).altOf(1, 1)!!
         assertFalse((alt.format as AltFormat.Typed).rawData)
     }
 
     @Test
     fun `Type I gives subslot bytes bit resolution and channels from AS_GENERAL, with no rates`() {
-        val format = parse().alt(1, 1)!!.format as AltFormat.Typed
-        assertEquals(FormatKind.TYPE_I, format.kind)
+        val format = parse().altOf(1, 1)!!.format as AltFormat.Typed
+        assertEquals(1, format.formatType)
         assertEquals(4, format.subslotBytes)
         assertEquals(24, format.bitResolution)
         assertEquals(2, format.channels)
@@ -163,7 +164,7 @@ class Uac2ParseTest {
 
     @Test
     fun `class-specific endpoint controls are bit pairs in bmControls and have no sampling control`() {
-        val cs = parse(stream(csAttributes = 0x80, csControls = 0b00_11_01_11)).alt(1, 1)!!.endpoints[0].classSpecific!!
+        val cs = parse(stream(csAttributes = 0x80, csControls = 0b00_11_01_11)).altOf(1, 1)!!.endpoints[0].classSpecific!!
         assertTrue(cs.maxPacketsOnly)
         assertFalse(cs.samplingFrequencyControl)
         assertEquals(ControlPresence.HOST_PROGRAMMABLE, cs.pitchControl)
@@ -173,44 +174,41 @@ class Uac2ParseTest {
 
     @Test
     fun `lock delay units and value come from Table 4-34`() {
-        val cs = parse().alt(1, 1)!!.endpoints[0].classSpecific!!
+        val cs = parse().altOf(1, 1)!!.endpoints[0].classSpecific!!
         assertEquals(2, cs.lockDelayUnits)
         assertEquals(0x0040, cs.lockDelay)
     }
 
     @Test
     fun `the feedback endpoint has no class-specific descriptor`() {
-        assertNull(parse().alt(1, 1)!!.endpoints[1].classSpecific)
+        assertNull(parse().altOf(1, 1)!!.endpoints[1].classSpecific)
     }
 
     @Test
-    fun `an interface association grouping the AudioControl and stream interfaces gives one function`() {
+    fun `an interface association grouping the AudioControl and stream interfaces gives the one function`() {
         val config = parseConfiguration(function(stream = stream()))
-        assertEquals(1, config.functions.size)
-        assertEquals(listOf(1), config.functions.single().streams.map { it.interfaceNumber })
+        assertEquals(listOf(1), config.function!!.streams.map { it.interfaceNumber })
     }
 
     // ---- AS_GENERAL length and the raw-data flag ----
 
     private fun altOf(vararg parts: ByteArray) = parseConfiguration(
         Desc.blob(Desc.acInterface(0, protocol = 0x20), Desc.acHeader2(), Desc.clockSource(10, 0x01, 0x00), Desc.asInterface(1, 1, 1, protocol = 0x20), *parts),
-    ).functions.single().streams.single().alts.single()
+    ).function!!.streams.single().alts.single()
 
     private fun asGeneralOfLength(length: Int): ByteArray =
         Desc.asGeneral2(1).copyOf(length).also { it[0] = length.toByte() }
 
     @Test
-    fun `an AS_GENERAL shorter than 10 bytes is truncated`() {
-        val alt = altOf(asGeneralOfLength(9), Desc.format2(4, 24), Desc.endpoint7(0x01, Desc.ISO_ADAPTIVE_DATA, 392, 1))
-        assertEquals(AltFormat.Unsupported(UnsupportedCodes.AS_GENERAL_TRUNCATED), alt.format)
-    }
-
-    @Test
-    fun `an AS_GENERAL of 10 bytes has bmFormats but no channel count, 11 has the count`() {
-        val ten = altOf(asGeneralOfLength(10), Desc.format2(4, 24), Desc.endpoint7(0x01, Desc.ISO_ADAPTIVE_DATA, 392, 1))
-        assertEquals(null, (ten.general as AsGeneral.Uac2).channels)
+    fun `an AS_GENERAL of 9 bytes keeps its terminal link and has no bmFormats, 10 has bmFormats, 11 the channel count`() {
+        val ep = Desc.endpoint7(0x01, Desc.ISO_ADAPTIVE_DATA, 392, 1)
+        val nine = altOf(asGeneralOfLength(9), Desc.format2(4, 24), ep)
+        assertEquals(1, nine.terminalLink)
+        assertTrue(nine.format is AltFormat.Typed)
+        val ten = altOf(asGeneralOfLength(10), Desc.format2(4, 24), ep)
         assertEquals(0x1L, (ten.general as AsGeneral.Uac2).bmFormats)
-        val eleven = altOf(asGeneralOfLength(11), Desc.format2(4, 24), Desc.endpoint7(0x01, Desc.ISO_ADAPTIVE_DATA, 392, 1))
+        assertNull((ten.general as AsGeneral.Uac2).channels)
+        val eleven = altOf(asGeneralOfLength(11), Desc.format2(4, 24), ep)
         assertEquals(2, (eleven.general as AsGeneral.Uac2).channels)
     }
 
@@ -222,5 +220,71 @@ class Uac2ParseTest {
             val format = alt.format as AltFormat.Typed
             assertTrue(format.rawData)
         }
+    }
+
+    // ---- entity lengths as the reference scanner registers them (DescriptorScanner.kt:907-985) ----
+
+    private fun cut(bytes: ByteArray, length: Int) = bytes.copyOf(length).also { it[0] = length.toByte() }
+
+    private fun entitiesOf(vararg entities: ByteArray, header: ByteArray = Desc.acHeader2()) =
+        parseConfiguration(Desc.blob(Desc.acInterface(0, protocol = 0x20), header, *entities)).function!!
+
+    @Test
+    fun `a Clock Source is registered from 4 bytes, its validity control from 6, else absent`() {
+        val full = Desc.clockSource(10, 0x07, 0x07)
+        for (length in 4..5) {
+            val source = entitiesOf(cut(full, length)).entity(10) as ClockSource
+            assertEquals("length $length", ControlPresence.ABSENT, source.validityControl)
+        }
+        assertNull(entitiesOf(cut(full, 3)).entity(10))
+        val six = entitiesOf(cut(full, 6)).entity(10) as ClockSource
+        assertEquals(ControlPresence.READ_ONLY, six.validityControl)
+    }
+
+    @Test
+    fun `a Clock Source is registered under a UAC1 header too`() {
+        val function = entitiesOf(Desc.clockSource(10, 0x07, 0x07), header = Desc.acHeader1(listOf(1)))
+        assertEquals(UacVersion.UAC1, function.version)
+        assertTrue(function.entity(10) is ClockSource)
+    }
+
+    @Test
+    fun `a Clock Multiplier is registered from 5 bytes, under either release`() {
+        val full = Desc.clockMultiplier(20, 10, 0x05)
+        assertEquals(10, (entitiesOf(cut(full, 5)).entity(20) as ClockMultiplier).sourceId)
+        assertNull(entitiesOf(cut(full, 4)).entity(20))
+        val uac1 = entitiesOf(cut(full, 5), header = Desc.acHeader1(listOf(1)))
+        assertEquals(10, (uac1.entity(20) as ClockMultiplier).sourceId)
+    }
+
+    @Test
+    fun `a UAC2 Output Terminal is accepted from 8 bytes and names its clock from 9`() {
+        val full = Desc.outputTerminal2(3, 0x0301, source = 2, clock = 10)
+        val eight = entitiesOf(cut(full, 8)).entity(3) as OutputTerminal
+        assertEquals(2, eight.sourceId)
+        assertNull(eight.clockSourceId)
+        assertEquals(10, (entitiesOf(cut(full, 9)).entity(3) as OutputTerminal).clockSourceId)
+        assertNull(entitiesOf(cut(full, 7)).entity(3))
+    }
+
+    // ---- one function per device: the first AudioControl interface wins (DescriptorScanner.kt:701-713,736) ----
+
+    @Test
+    fun `the first AudioControl interface owns every stream and later control descriptors are ignored`() {
+        val raw = Desc.blob(
+            Desc.acInterface(0, protocol = 0x20), Desc.acHeader2(), Desc.clockSource(10, 0x07, 0x07),
+            Desc.inputTerminal2(1, clock = 10),
+            Desc.acInterface(5, protocol = 0x20), Desc.acHeader2(), Desc.clockSource(11, 0x07, 0x07),
+            Desc.asInterface(1, 1, 1, protocol = 0x20), Desc.asGeneral2(1), Desc.format2(4, 24),
+            Desc.endpoint7(0x01, Desc.ISO_ADAPTIVE_DATA, 392, 1),
+            Desc.asInterface(6, 1, 1, protocol = 0x20), Desc.asGeneral2(1), Desc.format2(4, 24),
+            Desc.endpoint7(0x02, Desc.ISO_ADAPTIVE_DATA, 392, 1),
+        )
+        val config = parseConfiguration(raw)
+        val function = config.function!!
+        assertEquals(0, function.controlInterface)
+        assertEquals(listOf(1, 6), function.streams.map { it.interfaceNumber })
+        assertTrue(function.entity(10) is ClockSource)
+        assertNull(function.entity(11))
     }
 }

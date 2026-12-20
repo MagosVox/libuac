@@ -16,7 +16,7 @@ import io.github.magosvox.libuac.port.PortSession
 import io.github.magosvox.libuac.port.Requests
 
 /**
- * Feature Unit volume and mute requests for one audio function. Every call blocks until the
+ * Feature Unit volume requests for one audio function. Every call blocks until the
  * transfer ends and runs in a claim bracket on the Audio Control interface, under the port lock
  * of the [PortSession]; [classify] holds one bracket across all the range queries of one unit. A
  * failed claim is reported as [ControlOutcome.ClaimFailed]. An answer shorter than the request
@@ -28,11 +28,12 @@ import io.github.magosvox.libuac.port.Requests
  * Audio Control interface number in the low byte.
  *
  * - UAC1 volume range: GET_MIN 0x82, GET_MAX 0x83, GET_RES 0x84, two bytes each (§5.2.2.4.3.2).
- *   Current value: GET_CUR 0x81 / SET_CUR 0x01.
+ *   Current value: SET_CUR 0x01.
  * - UAC2 volume range: one RANGE request (0x02) answered by a two-byte count followed by
  *   (min, max, res) triplets of two bytes each (Table 5-5, Layout 2); the first triplet is used.
- *   Current value: CUR 0x01 (GET and SET).
- * - Mute: selector 1, one byte, CUR only; volume: selector 2, two bytes, signed, 1/256 dB.
+ *   Current value: CUR 0x01.
+ * - Volume: selector 2, two bytes, signed, 1/256 dB. The library neither reads the current volume
+ *   nor reads or sets mute.
  *
  * @param acInterface the Audio Control interface number of the function that owns the unit
  */
@@ -121,18 +122,11 @@ public class VolumeController(
         val index = indexFor(unitId)
         val words = IntArray(3)
         var total = 0
-        // MIN, MAX, then RES. The first short or failed answer ends the read; a failed RES alone
-        // is not fatal: the resolution then reads as 1/256 dB (`sound/usb/mixer.c` lines 1355-1358).
+        // MIN, MAX, then RES. A short or failed answer to any of the three fails the whole read.
         for ((position, request) in listOf(Requests.UAC1_GET_MIN, Requests.UAC1_GET_MAX, Requests.UAC1_GET_RES).withIndex()) {
             val data = ByteArray(2)
             val result = session.transfer(Requests.IN_INTERFACE, request, value, index, data, TIMEOUT_MS)
-            if (result < 2) {
-                if (position == 2) {
-                    words[2] = 1
-                    break
-                }
-                return ControlOutcome.TransferFailed(result)
-            }
+            if (result < 2) return ControlOutcome.TransferFailed(result)
             words[position] = data.u16(0)
             total += result
         }
@@ -145,24 +139,20 @@ public class VolumeController(
         return ControlOutcome.Answered(range, bytes)
     }
 
-    /** GET_CUR of the volume of [channel], in dB, as the device reports it (the silence word reads as the lowest representable value). */
-    public fun getVolumeDb(unitId: Int, channel: Int): ControlOutcome<Float> =
-        session.bracket(acInterface, onClaimFailed = { it }) {
-            val data = ByteArray(2)
-            val result = session.transfer(
-                Requests.IN_INTERFACE, curRequest(), valueFor(FeatureUnitControl.VOLUME, channel), indexFor(unitId),
-                data, TIMEOUT_MS,
-            )
-            if (result < 2) ControlOutcome.TransferFailed(result) else ControlOutcome.Answered(VolumeRange.fromQ78Word(data.u16(0)), result)
-        }
-
     /**
-     * SET_CUR of the volume of [channel]. [db] is clamped and snapped to [range] first, so the
-     * request always lies inside what the device reported. The value sent is returned.
+     * SET_CUR of the volume of [channel]. [db] is clamped and snapped first ([VolumeRange.clampAndSnap]:
+     * to [range], or to -60..0 dB unsnapped when [range] is null, and under [ceilingDb] when
+     * given), so the request always lies inside what the device reported. The value sent is returned.
      */
-    public fun setVolumeDb(unitId: Int, channel: Int, db: Float, range: VolumeRange): ControlOutcome<Float> =
+    internal fun setVolumeDb(
+        unitId: Int,
+        channel: Int,
+        db: Float,
+        range: VolumeRange?,
+        ceilingDb: Float? = null,
+    ): ControlOutcome<Float> =
         session.bracket(acInterface, onClaimFailed = { it }) {
-            val snapped = range.clampAndSnap(db)
+            val snapped = VolumeRange.clampAndSnap(db, range, ceilingDb)
             val data = VolumeRange.encodeQ78(snapped)
             val result = session.transfer(
                 Requests.OUT_INTERFACE, Requests.SET_CUR, valueFor(FeatureUnitControl.VOLUME, channel), indexFor(unitId),
@@ -172,30 +162,41 @@ public class VolumeController(
             if (result >= 0) ControlOutcome.Answered(snapped, result) else ControlOutcome.TransferFailed(result)
         }
 
-    /** GET_CUR of the mute state of [channel]: true when muted. */
-    public fun getMute(unitId: Int, channel: Int): ControlOutcome<Boolean> =
-        session.bracket(acInterface, onClaimFailed = { it }) {
-            val data = ByteArray(1)
-            val result = session.transfer(
-                Requests.IN_INTERFACE, curRequest(), valueFor(FeatureUnitControl.MUTE, channel), indexFor(unitId),
-                data, TIMEOUT_MS,
-            )
-            if (result < 1) ControlOutcome.TransferFailed(result) else ControlOutcome.Answered(data[0].toInt() != 0, result)
+    /**
+     * Sets the level of the unit by its [capability]. The level is clamped and snapped twice: once
+     * on [db] alone, then again on each channel's value with its balance offset added:
+     * - [VolumeCapability.MASTER]: channel 0 only, with [db]; balance does not apply.
+     * - [VolumeCapability.PER_CHANNEL] and [VolumeCapability.BOTH]: channels 1 and 2 only, with
+     *   [db] plus the channel's [balance] offset. A unit with both never has its master written.
+     * - [VolumeCapability.DEGENERATE] and [VolumeCapability.ABSENT]: nothing is sent and the
+     *   result counts as a success.
+     *
+     * Each value is clamped and snapped to [range] (to -60..0 dB when null) and under [ceilingDb]
+     * ([VolumeRange.clampAndSnap]). Each channel is its own claim bracket; the left write, the
+     * right write and nothing else run under one hold of the port lock. Feed the result to
+     * [StallSuppressor.record].
+     */
+    public fun setLevel(
+        unitId: Int,
+        capability: VolumeCapability,
+        db: Float,
+        balance: VolumeBalance,
+        range: VolumeRange?,
+        ceilingDb: Float? = null,
+    ): VolumeWrite = session.locked {
+        fun write(channel: Int, level: Float): Boolean =
+            setVolumeDb(unitId, channel, level, range, ceilingDb) is ControlOutcome.Answered
+        val effective = VolumeRange.clampAndSnap(db, range, ceilingDb)
+        when (capability) {
+            VolumeCapability.MASTER -> VolumeWrite(null, null, write(0, effective))
+            VolumeCapability.PER_CHANNEL, VolumeCapability.BOTH -> {
+                val left = write(1, effective + balance.leftDb)
+                val right = write(2, effective + balance.rightDb)
+                VolumeWrite(left, right, left || right)
+            }
+            VolumeCapability.DEGENERATE, VolumeCapability.ABSENT -> VolumeWrite(null, null, true)
         }
-
-    /** SET_CUR of the mute state of [channel]. */
-    public fun setMute(unitId: Int, channel: Int, muted: Boolean): ControlOutcome<Boolean> =
-        session.bracket(acInterface, onClaimFailed = { it }) {
-            val data = byteArrayOf(if (muted) 1 else 0)
-            val result = session.transfer(
-                Requests.OUT_INTERFACE, Requests.SET_CUR, valueFor(FeatureUnitControl.MUTE, channel), indexFor(unitId),
-                data, TIMEOUT_MS,
-            )
-            session.log(UacLogger.INFO, "SET_CUR mute unit=$unitId ch=$channel muted=$muted result=$result")
-            if (result >= 0) ControlOutcome.Answered(muted, result) else ControlOutcome.TransferFailed(result)
-        }
-
-    private fun curRequest(): Int = if (version == UacVersion.UAC1) Requests.UAC1_GET_CUR else Requests.UAC2_CUR
+    }
 
     private fun valueFor(control: FeatureUnitControl, channel: Int): Int = (control.selector shl 8) or (channel and 0xFF)
 
@@ -213,3 +214,17 @@ public class VolumeController(
         const val FIRST_TRIPLET_BYTES = 8
     }
 }
+
+/** The per-channel offsets, in dB, added to the level of a unit with per-channel controls. */
+public data class VolumeBalance(public val leftDb: Float = 0f, public val rightDb: Float = 0f)
+
+/**
+ * The outcome of [VolumeController.setLevel]. [left] and [right] say whether each per-channel
+ * write was accepted, and are null when the unit was written on its master channel or not at all;
+ * [any] is true when at least one write was accepted (or nothing was written).
+ */
+public data class VolumeWrite(
+    public val left: Boolean?,
+    public val right: Boolean?,
+    public val any: Boolean,
+)

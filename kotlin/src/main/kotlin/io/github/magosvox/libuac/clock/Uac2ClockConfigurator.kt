@@ -17,102 +17,114 @@ import io.github.magosvox.libuac.port.PortSession
 /**
  * The result of [Uac2ClockConfigurator.configurePreOpen].
  *
- * [readyToOpen] is false when the rate was refused ([verdict] is [RateVerdict.Refused]) or when
- * the clock is declared to report validity and did not report valid ([clockValidPoll] is
- * [ClockValidPollResult.NOT_VALID] or [ClockValidPollResult.TIMED_OUT_UNKNOWN]).
- * [clockValidPoll] is null when no poll ran (the rate SET_CUR failed and was tolerated).
+ * [readyToOpen] is false only when the rate was refused ([verdict] is [RateVerdict.Refused]). The
+ * clock valid poll never changes it; [clockValidPoll] is for the caller to log. It is null when no
+ * poll ran (the rate SET_CUR failed and was tolerated).
  */
 public data class Uac2ClockOutcome(
     public val readyToOpen: Boolean,
-    /** The clock source the rate was set on, after following the active selector pins. */
+    /** The clock source the rate was set on: the first-pin source behind the plan's terminal. */
     public val clockSourceId: Int,
-    /** The clock source's declared rate ranges, or why they could not be read. */
-    public val rateRange: RateRange,
-    /** The rate the clock ran at before SET_CUR, or null when it was not read plausibly. */
-    public val baselineRateHz: Int?,
     /** The rate SET_CUR transfer result: bytes transferred, or a negative or claim failure. */
     public val resultCode: Int,
     public val verdict: RateVerdict,
-    /** The last plausible rate read back after SET_CUR, or null when none was read. */
+    /** The plausible rate read back after SET_CUR, or null when none was read. */
     public val readbackRateHz: Int?,
     public val clockValidPoll: ClockValidPollResult?,
     /** Selector SET_CUR requests sent, and how many of them failed. */
     public val selectorRequestsIssued: Int,
     public val selectorRequestsFailed: Int,
-)
+) {
+    /**
+     * True only when the clock read back exactly the requested rate. Pass it to the transport's
+     * open call as the permission to interpret feedback by discovery: a discovered rate shift is
+     * never the only evidence of the rate, so a session with no readback (every UAC1 session, or a
+     * UAC2 clock that gave no plausible answer) is not permitted.
+     */
+    public val feedbackDiscoveryPermitted: Boolean
+        get() = readbackRateHz != null && verdict is RateVerdict.Verified
+}
 
 /**
- * UAC2 clock configuration, run before the streaming alt is selected. The order contract
- * (the Linux driver, `sound/usb/endpoint.c` lines 1522-1530: for UAC2 the clock rate is set
- * first and the alternate setting selected last) is:
+ * UAC2 clock configuration. The order of a stream start is:
  *
- * 1. each Clock Selector on the path is read; a host-programmable selector whose active pin
- *    differs from the first-pin path is set to that pin, any other selector is followed to its
- *    active pin (`sound/usb/clock.c` lines 326-420); the rate range and the current rate of the
- *    resulting clock source are read; then the rate SET_CUR is sent to that source;
- * 2. the settle pause ([ConfiguratorDefaults.POST_SET_CUR_SETTLE_MS]);
- * 3. the rate readback, then the Clock Valid poll;
- * 4. the caller claims the streaming interface (forced) and selects the alt; the transport starts last.
+ * 0. the caller claims the streaming interface (forced) and waits 60 ms, so bandwidth held by a
+ *    previous stream is released before the alt is selected;
+ * 1. the selector requests: a Clock Selector Control SET_CUR for every selector on the plan's first-pin path from the
+ *    terminal to the clock source, root first, including a selector with a single pin, all under
+ *    one claim; the first refused request stops the sequence;
+ * 2. the rate request: a Sampling Frequency Control SET_CUR to that first-pin clock source;
+ * 3. the settle pause ([ConfiguratorDefaults.POST_SET_CUR_SETTLE_MS]);
+ * 4. one rate readback, then the Clock Valid poll;
+ * 5. the caller opens the transport, which selects the alt, and starts it.
  *
- * Each request is its own claim bracket on the Audio Control interface, under the port lock. The
- * settle pause is taken outside the lock.
+ * The selector requests, the rate request and the readback are each a claim bracket on the Audio
+ * Control interface under the port lock; the valid poll is one bracket, lock held across its pauses.
+ * The settle pause is taken outside the lock.
  *
  * Rules, the same for every device ([ConfiguratorDefaults]):
  *
  * - A failed selector request is logged and the sequence goes on.
- * - A failed rate SET_CUR is tolerated, except when the rate range could not be read, the request
- *   differs from the baseline rate, and the failure is a negative result ([refuseUnverifiedStall]):
- *   then the rate is refused ([RefusalKind.TRANSFER_REFUSED]). A fixed-rate clock may stall the
+ * - A failed rate request is tolerated, except when [rateRangeKnown] is false, the request differs
+ *   from [baselineRateHz], and the failure is a negative result ([refuseUnverifiedStall]): then
+ *   the rate is refused ([RefusalKind.TRANSFER_REFUSED]). A fixed-rate clock may stall the
  *   request, which is harmless when the clock already runs at the requested rate.
- * - A plausible readback ([RateReadback.isInformative]) that differs from the request is read
- *   again, as the UAC1 series reads ([runReadSeries]), before the rate is refused
- *   ([RefusalKind.REPORTED_DIFFERENT_RATE]). An implausible or failed readback is an absence,
- *   not an error.
- * - A clock that reports not valid, or declares the control and gives no usable answer within the
- *   budget, is not ready to open. A clock without the control is.
+ * - After a successful rate request the rate is read back once. A plausible readback ([RateReadback.isInformative])
+ *   that differs from the request refuses the rate at once ([RefusalKind.REPORTED_DIFFERENT_RATE]).
+ *   An implausible or failed readback is an absence, not an error.
+ * - The Clock Valid poll is informational and never stops the open.
+ *
+ * The rate range is read separately with [Uac2ClockConfigurator.readRateRange].
  */
 public object Uac2ClockConfigurator {
 
+    /**
+     * Reads the clock source behind [plan]'s terminal (the first-pin source) for its rate ranges.
+     * Pass the answer to `planPlayback`, and `answer is RateRange.Ranges` as [configurePreOpen]'s
+     * `rateRangeKnown`.
+     */
+    public fun readRateRange(session: PortSession, plan: Uac2ClockPlan): RateRange {
+        val path = ClockResolver.resolve(plan.function, plan.terminalLink)
+        val sourceId = checkNotNull(path.clockSourceId) { "plan names a terminal with no resolvable clock source" }
+        return RateRangeQuery.query(session, sourceId, plan.function.controlInterface)
+    }
+
+    /**
+     * The pre-session probe of a rate switch: a bare rate SET_CUR to the first-pin clock source, with
+     * no selector requests, no settle pause and no readback. The rate is accepted when the transfer
+     * returns 0 or more bytes; a refusal, a transfer error or a failed claim is a failure. After an
+     * accepted probe [configurePreOpen] still runs and sends the rate again.
+     */
+    public fun probeRate(session: PortSession, plan: Uac2ClockPlan): Boolean {
+        val path = ClockResolver.resolve(plan.function, plan.terminalLink)
+        val sourceId = checkNotNull(path.clockSourceId) { "plan names a terminal with no resolvable clock source" }
+        return ClockSourceControl.setRate(session, sourceId, plan.function.controlInterface, plan.requestedRateHz) is ControlOutcome.Answered
+    }
+
+    /**
+     * @param baselineRateHz the connection's scan baseline (`scanBaseline`). Null is for native DSD
+     *   only: it means the requested rate, which keeps the stall guard off. A null `scanBaseline`
+     *   is not passed here; it refuses the stream.
+     * @param rateRangeKnown false when the rate range could not be read; see the class rules.
+     */
     public fun configurePreOpen(
         session: PortSession,
         plan: Uac2ClockPlan,
         settleMs: Long = ConfiguratorDefaults.POST_SET_CUR_SETTLE_MS,
+        baselineRateHz: Int? = null,
+        rateRangeKnown: Boolean = true,
     ): Uac2ClockOutcome {
         val function = plan.function
         val ac = function.controlInterface
         val requested = plan.requestedRateHz
-        val firstPath = ClockResolver.resolve(function, plan.terminalLink)
-        val wantedPins = firstPath.selectorControls.associate { it.selectorEntityId to it.chosenSourceIndex }
-        var selectorsIssued = 0
-        var selectorsFailed = 0
-
-        val followed = ClockResolver.follow(function, plan.terminalLink) { selector ->
-            val wanted = wantedPins[selector.id]
-            if (selector.sourceIds.size == 1) return@follow 1
-            val active = (ClockSelectorControl.read(session, selector.id, ac) as? ControlOutcome.Answered)
-                ?.value?.takeIf { it in 1..selector.sourceIds.size }
-            if (selector.selectorControl == ControlPresence.HOST_PROGRAMMABLE && wanted != null && active != wanted) {
-                selectorsIssued++
-                if (ClockSelectorControl.write(session, SelectorControl(selector.id, wanted), ac) is ControlOutcome.Answered) {
-                    wanted
-                } else {
-                    selectorsFailed++
-                    session.log(UacLogger.WARN, "clock selector ${selector.id}: SET_CUR to pin $wanted failed")
-                    active ?: wanted
-                }
-            } else {
-                active ?: wanted ?: 1
-            }
-        }
-        val sourceId = checkNotNull(followed.clockSourceId ?: firstPath.clockSourceId) {
-            "plan names a terminal with no resolvable clock source"
-        }
+        val baseline = baselineRateHz ?: requested
+        val path = ClockResolver.resolve(function, plan.terminalLink)
+        val sourceId = checkNotNull(path.clockSourceId) { "plan names a terminal with no resolvable clock source" }
         val validityControl = function.entities.filterIsInstance<ClockSource>()
             .firstOrNull { it.id == sourceId }?.validityControl ?: ControlPresence.ABSENT
 
-        val rateRange = RateRangeQuery.query(session, sourceId, ac)
-        val baseline = (ClockSourceControl.readRate(session, sourceId, ac) as? ControlOutcome.Answered)
-            ?.value?.takeIf { RateReadback.isInformative(it) }
+        val selectors = ClockSelectorControl.apply(session, path.selectorControls, ac)
+        if (!selectors.ok) session.log(UacLogger.WARN, "clock selector sequence stopped: issued=${selectors.issued}")
 
         val setCur = ClockSourceControl.setRate(session, sourceId, ac, requested)
         val resultCode = setCur.code
@@ -126,17 +138,15 @@ public object Uac2ClockConfigurator {
         ) = Uac2ClockOutcome(
             readyToOpen = ready,
             clockSourceId = sourceId,
-            rateRange = rateRange,
-            baselineRateHz = baseline,
             resultCode = resultCode,
             verdict = verdict,
             readbackRateHz = readback,
             clockValidPoll = poll,
-            selectorRequestsIssued = selectorsIssued,
-            selectorRequestsFailed = selectorsFailed,
+            selectorRequestsIssued = selectors.issued,
+            selectorRequestsFailed = selectors.failed,
         )
 
-        if (refuseUnverifiedStall(rateRange is RateRange.Ranges, succeeded, resultCode, requested, baseline)) {
+        if (refuseUnverifiedStall(rateRangeKnown, succeeded, resultCode, requested, baseline)) {
             session.log(UacLogger.ERROR, "SET_CUR failed with the rate range unknown (rc=$resultCode): $requested Hz is unverified (baseline=$baseline Hz)")
             return outcome(false, RateVerdict.Refused(RefusalKind.TRANSFER_REFUSED, null))
         }
@@ -149,31 +159,17 @@ public object Uac2ClockConfigurator {
         var verdict: RateVerdict = RateVerdict.UnverifiedAccept
         var readbackHz: Int? = null
         if (succeeded) {
-            val seriesStart = session.clock.nowMs()
-            val first = ClockSourceControl.readRate(session, sourceId, ac)
-            val firstRead = RateRead(
-                rawHz = (first as? ControlOutcome.Answered)?.value,
-                elapsedMs = session.clock.nowMs() - seriesStart,
-                atMs = 0L,
-            )
-            when {
-                !firstRead.informative -> {
-                    session.log(UacLogger.WARN, "clock readback ${firstRead.rawHz} Hz is not plausible; treated as no report")
-                }
-                firstRead.rawHz == requested -> {
-                    verdict = RateVerdict.Verified
-                    readbackHz = firstRead.rawHz
-                }
-                else -> {
-                    session.log(UacLogger.WARN, "clock readback ${firstRead.rawHz} Hz differs from the requested $requested Hz; reading again")
-                    val (reads, seriesVerdict) = runReadSeries(session, requested, listOf(firstRead), seriesStart) {
-                        ClockSourceControl.readRate(session, sourceId, ac)
-                    }
-                    verdict = seriesVerdict
-                    readbackHz = reads.lastOrNull { it.informative }?.rawHz
-                }
+            val raw = (ClockSourceControl.readRate(session, sourceId, ac) as? ControlOutcome.Answered)?.value
+            val plausible = raw?.takeIf { RateReadback.isInformative(it) }
+            if (raw != null && plausible == null) {
+                session.log(UacLogger.WARN, "clock readback $raw Hz is not plausible; treated as no report")
             }
-            if (verdict is RateVerdict.Refused) return outcome(false, verdict, readbackHz)
+            readbackHz = plausible
+            if (plausible != null && plausible != requested) {
+                session.log(UacLogger.ERROR, "clock readback $plausible Hz differs from the requested $requested Hz")
+                return outcome(false, RateVerdict.Refused(RefusalKind.REPORTED_DIFFERENT_RATE, plausible), plausible)
+            }
+            if (plausible != null) verdict = RateVerdict.Verified
         }
 
         var poll: ClockValidPollResult? = null
@@ -181,8 +177,7 @@ public object Uac2ClockConfigurator {
             poll = ClockSourceControl.pollValid(session, validityControl != ControlPresence.ABSENT, sourceId, ac)
             session.log(UacLogger.INFO, "clock valid poll: $poll")
         }
-        val clockReady = poll != ClockValidPollResult.NOT_VALID && poll != ClockValidPollResult.TIMED_OUT_UNKNOWN
-        return outcome(clockReady, verdict, readbackHz, poll)
+        return outcome(true, verdict, readbackHz, poll)
     }
 
     /**

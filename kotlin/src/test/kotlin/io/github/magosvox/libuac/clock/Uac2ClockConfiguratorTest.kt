@@ -8,6 +8,7 @@
 package io.github.magosvox.libuac.clock
 
 import io.github.magosvox.libuac.descriptor.AudioFunction
+import io.github.magosvox.libuac.diagnostics.ControlOutcome
 import io.github.magosvox.libuac.support.Desc
 import io.github.magosvox.libuac.support.FakePort
 import io.github.magosvox.libuac.support.Functions
@@ -21,14 +22,17 @@ import org.junit.Test
 
 /**
  * [Uac2ClockConfigurator.configurePreOpen]: the sequence that runs before the caller selects the
- * streaming alt (wire invariant W1). Each request is its own bracket on the Audio Control
- * interface (interface 0 here); the streaming interface (1) is never touched. A refusal comes
- * back as a [RateVerdict] in the outcome; nothing is thrown.
+ * streaming alt: the clock is set and checked first, and only then does the caller select the alt.
+ * The sequence is selector SET_CUR requests in one bracket, the rate
+ * SET_CUR, one settle pause, one readback, then the validity poll, which never gates readiness.
+ * A refusal comes back as a [RateVerdict] in the outcome; nothing is thrown. The streaming
+ * interface is never touched.
  */
 class Uac2ClockConfiguratorTest {
 
     private val ac = 0
     private val function: AudioFunction = Functions.parse(Functions.uac2())
+    private val noSelector: AudioFunction = Functions.parse(Functions.uac2(selector = false))
 
     private fun run(
         device: Uac2Device = Uac2Device(),
@@ -53,20 +57,18 @@ class Uac2ClockConfiguratorTest {
         }
     }
 
-    // ---- order (W1) ----
+    // ---- order (clock before the alt is opened) and the brackets ----
 
     @Test
-    fun `range, baseline, rate SET_CUR, settle, readback and the validity poll run in that order`() {
-        val (port, outcome, device) = run(Uac2Device(readbacks = listOf(44_100, 48_000)), Functions.parse(Functions.uac2(selector = false)))
-        assertEquals(listOf("range", "rateRead", "rateWrite", "rateRead", "poll"), kinds(port))
+    fun `without a selector the order is rate SET_CUR, settle, one readback, then the poll`() {
+        val (port, outcome, device) = run(Uac2Device(readbacks = listOf(48_000)), noSelector)
+        assertEquals(listOf("rateWrite", "rateRead", "poll"), kinds(port))
         val events = port.events
         val sleepAt = events.indexOf("sleep(50)")
         assertTrue(sleepAt > events.indexOfFirst { it.startsWith("xfer(0x21,0x1,0x100,0xa00") })
-        assertTrue(sleepAt < events.indexOfLast { it.startsWith("xfer(0xa1,0x1,0x100,0xa00") })
+        assertTrue(sleepAt < events.indexOfFirst { it.startsWith("xfer(0xa1,0x1,0x100,0xa00") })
         assertTrue(outcome.readyToOpen)
         assertEquals(10, outcome.clockSourceId)
-        assertEquals(RateRange.Ranges(listOf(RateSubRange(44_100, 192_000, 0))), outcome.rateRange)
-        assertEquals(44_100, outcome.baselineRateHz)
         assertEquals(RateVerdict.Verified, outcome.verdict)
         assertEquals(48_000, outcome.readbackRateHz)
         assertEquals(ClockValidPollResult.VALID, outcome.clockValidPoll)
@@ -76,106 +78,153 @@ class Uac2ClockConfiguratorTest {
     }
 
     @Test
+    fun `no RANGE request and no baseline read are issued before the rate SET_CUR`() {
+        val (port, _, _) = run(Uac2Device(), function)
+        assertFalse(kinds(port).contains("range"))
+        assertEquals("selectorWrite", kinds(port).first())
+        assertEquals(1, kinds(port).count { it == "rateRead" })
+    }
+
+    @Test
     fun `only the Audio Control interface is claimed, always with force, and every claim is released`() {
-        val (port, _, _) = run(Uac2Device(activePin = 2))
+        val (port, _, _) = run()
         assertTrue(port.claims.isNotEmpty())
         assertTrue(port.claims.all { it == ac to true })
         assertEquals(port.claims.size, port.releases.size)
-        assertTrue(port.releases.all { it == ac })
     }
 
     @Test
     fun `the settle pause is taken between brackets, never while an interface is held`() {
-        val (port, _, _) = run()
+        val (port, _, _) = run(Uac2Device(readbacks = listOf(48_000)), noSelector)
         val events = port.events
         val sleepAt = events.indexOf("sleep(50)")
         assertEquals(events.take(sleepAt).count { it.startsWith("claim") }, events.take(sleepAt).count { it.startsWith("release") })
     }
 
-    // ---- selector: follow versus write ----
+    // ---- selector: SET_CUR of every selector on the first-pin path, one claim ----
 
     @Test
-    fun `a writable selector whose active pin differs is written to the resolved pin before the rate`() {
-        val (port, outcome, device) = run(Uac2Device(activePin = 2))
-        assertEquals(listOf("selectorRead", "selectorWrite", "range", "rateRead", "rateWrite", "rateRead", "poll"), kinds(port))
-        assertEquals(listOf(1), device.selectorWrites)
-        assertEquals(1, outcome.selectorRequestsIssued)
-        assertEquals(0, outcome.selectorRequestsFailed)
-        assertEquals(10, outcome.clockSourceId)
-        assertEquals(listOf(10 to 48_000), device.rateWrites)
+    fun `a selector is written to the first pin without a read, even when it is already active`() {
+        for (active in listOf(1, 2)) {
+            val (port, outcome, device) = run(Uac2Device(activePin = active))
+            assertEquals(listOf("selectorWrite", "rateWrite", "rateRead", "poll"), kinds(port))
+            assertEquals(listOf(1), device.selectorWrites)
+            assertEquals(1, outcome.selectorRequestsIssued)
+            assertEquals(0, outcome.selectorRequestsFailed)
+            assertEquals(10, outcome.clockSourceId)
+            assertEquals(listOf(10 to 48_000), device.rateWrites)
+        }
     }
 
     @Test
-    fun `a writable selector already on the resolved pin is read and not written`() {
-        val (port, outcome, device) = run(Uac2Device(activePin = 1))
-        assertEquals("selectorRead", kinds(port).first())
-        assertFalse(kinds(port).contains("selectorWrite"))
-        assertEquals(0, outcome.selectorRequestsIssued)
-        assertTrue(device.selectorWrites.isEmpty())
+    fun `the selector request is SET_CUR of the selector control with one data byte`() {
+        val (port, _, _) = run()
+        val t = port.transfers.first()
+        assertEquals(listOf(0x21, 0x01, 0x0100, (Functions.SELECTOR shl 8) or ac, 1, 1000), listOf(t.requestType, t.request, t.value, t.index, t.length, t.timeoutMs))
+        assertEquals(listOf(1), t.data)
     }
 
     @Test
-    fun `a read-only selector is followed, and the rate goes to the active source`() {
+    fun `a read-only selector is written all the same, the rate goes to the first-pin source`() {
         val readOnly = Functions.parse(Functions.uac2(selectorProgrammable = false))
         val (port, outcome, device) = run(Uac2Device(activePin = 2), readOnly)
-        assertFalse(kinds(port).contains("selectorWrite"))
-        assertEquals(11, outcome.clockSourceId)
-        assertEquals(listOf(11 to 48_000), device.rateWrites)
-        assertTrue(device.rateReads.all { it == 11 })
-        assertTrue(port.transfers.last().index shr 8 == 11)
+        assertEquals(listOf(1), device.selectorWrites)
+        assertEquals(10, outcome.clockSourceId)
+        assertEquals(listOf(10 to 48_000), device.rateWrites)
+        assertTrue(port.transfers.filter { it.requestType == 0xA1 && it.value == 0x0100 }.all { it.index shr 8 == 10 })
     }
 
     @Test
-    fun `a failed selector write is counted and the active pin is followed`() {
-        val (_, outcome, device) = run(Uac2Device(activePin = 2, selectorWriteResult = -1))
+    fun `the selector requests share one claim bracket and the rate request has its own`() {
+        val (port, _, _) = run(Uac2Device(readbacks = listOf(48_000)))
+        val events = port.events
+        val firstRelease = events.indexOfFirst { it.startsWith("release") }
+        assertEquals(1, events.take(firstRelease).count { it.startsWith("xfer") })
+        assertEquals(listOf("claim", "xfer", "release"), events.take(3).map { it.substringBefore('(') })
+        assertEquals(listOf("claim", "xfer", "release"), events.drop(3).take(3).map { it.substringBefore('(') })
+    }
+
+    @Test
+    fun `a failed selector request is counted, stops the selector run and the rate still goes out`() {
+        val (_, outcome, device) = run(Uac2Device(selectorWriteResult = -1))
         assertEquals(1, outcome.selectorRequestsIssued)
         assertEquals(1, outcome.selectorRequestsFailed)
-        assertEquals(11, outcome.clockSourceId)
-        assertEquals(listOf(11 to 48_000), device.rateWrites)
+        assertEquals(10, outcome.clockSourceId)
+        assertEquals(listOf(10 to 48_000), device.rateWrites)
+        assertTrue(outcome.readyToOpen)
     }
 
     @Test
-    fun `a read-only selector that cannot be read falls back to the resolved pin`() {
-        val readOnly = Functions.parse(Functions.uac2(selectorProgrammable = false))
-        val (_, outcome, _) = run(Uac2Device(selectorReadStalls = true), readOnly)
-        assertEquals(10, outcome.clockSourceId)
+    fun `a failed claim sends no selector request and counts none`() {
+        val port = Uac2Device().port().also { it.claimResult = false }
+        val outcome = Uac2ClockConfigurator.configurePreOpen(port.session(), Uac2ClockPlan(function, 1, 48_000), 0L)
+        assertEquals(0, outcome.selectorRequestsIssued)
+        assertEquals(0, outcome.selectorRequestsFailed)
+        assertTrue(port.transfers.isEmpty())
     }
 
     // ---- rate SET_CUR failure ----
 
     @Test
-    fun `a failed rate SET_CUR with a known range is tolerated and skips readback and poll`() {
-        val (port, outcome, _) = run(Uac2Device(setRateResult = -1), Functions.parse(Functions.uac2(selector = false)))
-        assertEquals(listOf("range", "rateRead", "rateWrite"), kinds(port))
+    fun `a failed rate SET_CUR at the baseline rate is tolerated and skips readback and poll`() {
+        val (port, outcome, _) = run(Uac2Device(setRateResult = -1), noSelector)
+        assertEquals(listOf("rateWrite"), kinds(port))
         assertEquals(-1, outcome.resultCode)
-        assertEquals(RateVerdict.UnverifiedAccept, outcome.verdict)
         assertNull(outcome.readbackRateHz)
         assertNull(outcome.clockValidPoll)
         assertTrue(outcome.readyToOpen)
     }
 
     @Test
-    fun `a failed SET_CUR with an unknown range and a changed rate is refused in the outcome, not thrown`() {
-        val (port, outcome, _) = run(Uac2Device(ranges = null, setRateResult = -1, readbacks = listOf(44_100)), Functions.parse(Functions.uac2(selector = false)))
+    fun `no baseline read and no RANGE request - the baseline is an input and defaults to the requested rate`() {
+        // the range is a separate public call
+        val (port, _, _) = run(Uac2Device(setRateResult = -1), noSelector)
+        assertEquals(listOf("rateWrite"), kinds(port))
+    }
+
+    @Test
+    fun `with the range unknown and a baseline other than the request, a stalled SET_CUR is refused at once`() {
+        val device = Uac2Device(setRateResult = -1)
+        val port = device.port()
+        val outcome = Uac2ClockConfigurator.configurePreOpen(
+            port.session(), Uac2ClockPlan(noSelector, 1, 48_000), 50L, baselineRateHz = 44_100, rateRangeKnown = false,
+        )
         assertFalse(outcome.readyToOpen)
         assertEquals(RateVerdict.Refused(RefusalKind.TRANSFER_REFUSED, null), outcome.verdict)
-        assertTrue(outcome.rateRange is RateRange.Unknown)
         assertFalse(port.events.any { it.startsWith("sleep") })
-        assertFalse(kinds(port).contains("poll"))
+        assertEquals(listOf("rateWrite"), kinds(port))
     }
 
     @Test
-    fun `a failed SET_CUR with an unknown range and an unknown baseline is refused`() {
-        val (_, outcome, _) = run(Uac2Device(ranges = null, setRateResult = -1, readbacks = listOf(null)), Functions.parse(Functions.uac2(selector = false)))
-        assertFalse(outcome.readyToOpen)
-        assertEquals(RateVerdict.Refused(RefusalKind.TRANSFER_REFUSED, null), outcome.verdict)
-    }
-
-    @Test
-    fun `a failed SET_CUR with an unknown range is tolerated when the clock already runs at the rate`() {
-        val (_, outcome, _) = run(Uac2Device(ranges = null, setRateResult = -1, readbacks = listOf(48_000)), Functions.parse(Functions.uac2(selector = false)))
+    fun `with the range unknown and the baseline equal to the request, a stalled SET_CUR is tolerated`() {
+        val device = Uac2Device(setRateResult = -1)
+        val outcome = Uac2ClockConfigurator.configurePreOpen(
+            device.port().session(), Uac2ClockPlan(noSelector, 1, 48_000), 0L, baselineRateHz = 48_000, rateRangeKnown = false,
+        )
         assertTrue(outcome.readyToOpen)
-        assertEquals(RateVerdict.UnverifiedAccept, outcome.verdict)
+    }
+
+    @Test
+    fun `a stalled SET_CUR with a known range is tolerated whatever the baseline`() {
+        val device = Uac2Device(setRateResult = -1)
+        val outcome = Uac2ClockConfigurator.configurePreOpen(
+            device.port().session(), Uac2ClockPlan(noSelector, 1, 48_000), 0L, baselineRateHz = 44_100, rateRangeKnown = true,
+        )
+        assertTrue(outcome.readyToOpen)
+    }
+
+    @Test
+    fun `feedback discovery is permitted only when the readback equals the request`() {
+        val (_, verified, _) = run(Uac2Device(readbacks = listOf(48_000)), noSelector)
+        assertTrue(verified.feedbackDiscoveryPermitted)
+        for (readback in listOf(0, -1, null)) {
+            val (_, absent, _) = run(Uac2Device(readbacks = listOf(readback)), noSelector)
+            assertFalse("readback $readback", absent.feedbackDiscoveryPermitted)
+        }
+        val (_, different, _) = run(Uac2Device(readbacks = listOf(44_100)), noSelector)
+        assertFalse(different.feedbackDiscoveryPermitted)
+        val (_, stalled, _) = run(Uac2Device(setRateResult = -1), noSelector)
+        assertFalse(stalled.feedbackDiscoveryPermitted)
     }
 
     @Test
@@ -189,64 +238,87 @@ class Uac2ClockConfiguratorTest {
         assertFalse(rule(false, false, 0, 48_000, 44_100))
     }
 
-    // ---- readback: re-read before refusal ----
+    // ---- readback: one read, a mismatch is refused at once ----
 
     @Test
-    fun `a first readback that differs is re-read, and a device that settles is verified`() {
-        // baseline 44100, first readback 44100 (not yet committed), then 48000 twice
-        val device = Uac2Device(readbacks = listOf(44_100, 44_100, 48_000, 48_000))
-        val (port, outcome, _) = run(device, Functions.parse(Functions.uac2(selector = false)))
-        assertEquals(RateVerdict.Verified, outcome.verdict)
-        assertTrue(outcome.readyToOpen)
-        assertEquals(48_000, outcome.readbackRateHz)
-        assertEquals(4, device.rateReads.size)
-        assertTrue(port.events.count { it == "sleep(25)" } >= 2)
-        assertEquals(ClockValidPollResult.VALID, outcome.clockValidPoll)
-    }
-
-    @Test
-    fun `a device stuck on another rate is refused only after the read series`() {
+    fun `a readback that differs from the request is refused at once, with no re-read`() {
         val device = Uac2Device(readbacks = listOf(44_100))
-        val (port, outcome, _) = run(device, Functions.parse(Functions.uac2(selector = false)))
+        val (port, outcome, _) = run(device, noSelector)
         assertEquals(RateVerdict.Refused(RefusalKind.REPORTED_DIFFERENT_RATE, 44_100), outcome.verdict)
         assertFalse(outcome.readyToOpen)
-        assertTrue("re-read before refusing, got ${device.rateReads.size}", device.rateReads.size > 3)
-        assertNull(outcome.clockValidPoll)
-        assertFalse(kinds(port).contains("poll"))
+        assertEquals(1, device.rateReads.size)
+        assertEquals(1, port.events.count { it.startsWith("sleep") })
     }
 
     @Test
-    fun `a first readback that matches is verified without a re-read`() {
-        val device = Uac2Device(readbacks = listOf(44_100, 48_000))
-        run(device, Functions.parse(Functions.uac2(selector = false)))
-        assertEquals(2, device.rateReads.size)
+    fun `a readback that matches is verified with one read`() {
+        val device = Uac2Device(readbacks = listOf(48_000))
+        val (_, outcome, _) = run(device, noSelector)
+        assertEquals(1, device.rateReads.size)
+        assertEquals(RateVerdict.Verified, outcome.verdict)
     }
 
     @Test
-    fun `an implausible, zero or failed readback is an absence`() {
+    fun `the readback is one transfer of 4 bytes with a 250 ms timeout`() {
+        val (port, _, _) = run(Uac2Device(readbacks = listOf(48_000)), noSelector)
+        val t = port.transfers.first { it.requestType == 0xA1 && it.value == 0x0100 }
+        assertEquals(listOf(4, 250), listOf(t.length, t.timeoutMs))
+    }
+
+    @Test
+    fun `an implausible, zero or failed readback is an absence and the rate is accepted unverified`() {
         for (readback in listOf(8_000_000, 0, -1, null)) {
-            val (_, outcome, _) = run(Uac2Device(readbacks = listOf(44_100, readback)), Functions.parse(Functions.uac2(selector = false)))
+            val (_, outcome, _) = run(Uac2Device(readbacks = listOf(readback)), noSelector)
             assertNull("readback $readback", outcome.readbackRateHz)
             assertEquals(RateVerdict.UnverifiedAccept, outcome.verdict)
             assertTrue(outcome.readyToOpen)
         }
     }
 
-    // ---- validity poll and readiness ----
+    // ---- validity poll never changes readiness, one claim for the whole poll ----
 
     @Test
-    fun `a clock that never reports lock is not ready to open`() {
-        val (_, outcome, _) = run(Uac2Device(valid = 0), Functions.parse(Functions.uac2(selector = false)))
+    fun `a clock that never reports lock is still ready to open`() {
+        val (_, outcome, _) = run(Uac2Device(valid = 0, readbacks = listOf(48_000)), noSelector)
         assertEquals(ClockValidPollResult.NOT_VALID, outcome.clockValidPoll)
         assertEquals(RateVerdict.Verified, outcome.verdict)
-        assertFalse(outcome.readyToOpen)
+        assertTrue(outcome.readyToOpen)
     }
 
     @Test
-    fun `a stalled poll is TIMED_OUT_UNKNOWN and not ready to open`() {
-        val (_, outcome, _) = run(Uac2Device(valid = null), Functions.parse(Functions.uac2(selector = false)))
+    fun `a stalled poll is TIMED_OUT_UNKNOWN and still ready to open`() {
+        val (_, outcome, _) = run(Uac2Device(valid = null, readbacks = listOf(48_000)), noSelector)
         assertEquals(ClockValidPollResult.TIMED_OUT_UNKNOWN, outcome.clockValidPoll)
-        assertFalse(outcome.readyToOpen)
+        assertTrue(outcome.readyToOpen)
+    }
+
+    @Test
+    fun `the whole poll is one claim, with its pauses inside the bracket`() {
+        val (port, _, _) = run(Uac2Device(valid = 0, readbacks = listOf(48_000)), noSelector)
+        val events = port.events
+        val pollStart = events.indexOfLast { it.startsWith("claim") }
+        val pollEnd = events.indexOfLast { it.startsWith("release") }
+        val inside = events.subList(pollStart, pollEnd + 1)
+        assertTrue(inside.count { it.startsWith("xfer(0xa1,0x1,0x200") } > 1)
+        assertTrue(inside.any { it == "sleep(25)" })
+        assertEquals(1, inside.count { it.startsWith("claim") })
+    }
+
+    @Test
+    fun `a failed claim for the poll is UNSUPPORTED and leaves readiness alone`() {
+        val device = Uac2Device(readbacks = listOf(48_000))
+        val port = device.port()
+        var claims = 0
+        val wrapped = object : io.github.magosvox.libuac.port.UsbControlPort by port {
+            override fun claimInterface(number: Int, force: Boolean): Boolean {
+                claims++
+                return if (claims == 3) false else port.claimInterface(number, force)
+            }
+        }
+        val session = io.github.magosvox.libuac.port.PortSession(wrapped, port.time.sleeper, port.time.clock, io.github.magosvox.libuac.diagnostics.UacLogger.NONE)
+        val outcome = Uac2ClockConfigurator.configurePreOpen(session, Uac2ClockPlan(noSelector, 1, 48_000), 0L)
+        assertEquals(ClockValidPollResult.UNSUPPORTED, outcome.clockValidPoll)
+        assertTrue(outcome.readyToOpen)
     }
 
     @Test
@@ -256,15 +328,15 @@ class Uac2ClockConfiguratorTest {
             Desc.clockSource(10, 0x03, 0x03), Desc.inputTerminal2(1, clock = 10),
             Desc.asInterface(1, 1, 1, 0x20), Desc.asGeneral2(1), Desc.format2(4, 24), Desc.endpoint7(0x01, Desc.ISO_ADAPTIVE_DATA, 392, 1),
         )
-        val (port, outcome, _) = run(function = Functions.parse(raw))
+        val (port, outcome, _) = run(Uac2Device(readbacks = listOf(48_000)), Functions.parse(raw))
         assertEquals(ClockValidPollResult.UNSUPPORTED, outcome.clockValidPoll)
         assertFalse(kinds(port).contains("poll"))
         assertTrue(outcome.readyToOpen)
     }
 
     @Test
-    fun `a settle of zero takes no pause`() {
-        val (port, _, _) = run(settleMs = 0L, function = Functions.parse(Functions.uac2(selector = false)))
+    fun `a settle of zero takes no pause before the readback`() {
+        val (port, _, _) = run(Uac2Device(readbacks = listOf(48_000)), noSelector, settleMs = 0L)
         assertFalse(port.events.any { it == "sleep(0)" })
     }
 
@@ -273,8 +345,6 @@ class Uac2ClockConfiguratorTest {
         assertEquals(50L, ConfiguratorDefaults.POST_SET_CUR_SETTLE_MS)
         assertEquals(500L, ConfiguratorDefaults.CLOCK_VALID_POLL_BUDGET_MS)
         assertEquals(25L, ConfiguratorDefaults.CLOCK_VALID_POLL_INTERVAL_MS)
-        assertEquals(500L, ConfiguratorDefaults.READ_SERIES_BUDGET_MS)
-        assertEquals(25L, ConfiguratorDefaults.READ_SERIES_INTERVAL_MS)
         assertEquals(1000, ConfiguratorDefaults.UAC1_TRANSFER_TIMEOUT_MS)
     }
 }

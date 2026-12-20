@@ -29,11 +29,12 @@ public data class Uac1RateOutcome(
 )
 
 /**
- * UAC1 endpoint rate configuration. Run it after the streaming alt has been selected: the
+ * UAC1 endpoint rate configuration. The caller claims the streaming interface (forced), waits
+ * 60 ms and opens the transport, which selects the alt; run this after that open: the
  * Sampling Frequency Control addresses the isochronous endpoint, which exists only in an
  * operating alt (USB Audio 1.0 §3.7.2 and §5.2.3.2.3.1). The specification states no order; this
  * one matches the Linux driver, which selects the interface before it sets the endpoint rate for
- * UAC1 (`sound/usb/endpoint.c` lines 1504-1522).
+ * UAC1 (`sound/usb/endpoint.c`, v7.3-rc7, lines 1504-1522).
  *
  * The decision is keyed on bit D0 of the class-specific endpoint descriptor's `bmAttributes`
  * (UAC1 Table 4-21), not on how many rates the alt lists:

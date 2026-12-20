@@ -10,19 +10,16 @@ package io.github.magosvox.libuac.descriptor
 /**
  * The audio structure of one USB configuration, read from its raw descriptor bytes.
  *
- * Entity identifiers are unique only within one audio function, so every entity and every
- * streaming interface lives inside its [AudioFunction]; a composite device with several audio
- * functions yields several entries in [functions].
+ * A device is read as one audio function: later AudioControl interfaces are ignored.
  */
 public data class UacConfiguration(
     /** The device descriptor's identity fields, or null when the bytes do not start with one. */
     public val device: DeviceIdentity?,
-    /** One entry per audio function whose class version is 1.00 or 2.00. */
-    public val functions: List<AudioFunction>,
-    /** Audio interfaces the library does not model, each with the reason. */
-    public val unsupported: List<UnsupportedInterface>,
-    /** True when the bytes held a second configuration descriptor; it was not read. */
-    public val hasFurtherConfigurations: Boolean,
+    /**
+     * The device's one audio function: the first AudioControl interface and every AudioStreaming
+     * alt. Null when the bytes hold neither.
+     */
+    public val function: AudioFunction?,
 )
 
 /**
@@ -36,56 +33,31 @@ public data class DeviceIdentity(
     public val bcdDevice: Int,
 )
 
-/** An audio interface that is described but not modelled. [code] is one of [UnsupportedCodes]. */
-public data class UnsupportedInterface(
-    public val interfaceNumber: Int,
-    public val code: String,
-)
-
 /** The reasons the model reports instead of guessing. */
 public object UnsupportedCodes {
-    /** The AudioControl header names a class release other than 1.00 or 2.00. */
-    public const val ADC_VERSION: String = "ADC_VERSION"
-
-    /** An AudioStreaming interface that no AudioControl interface owns. */
-    public const val ORPHAN_STREAM_INTERFACE: String = "ORPHAN_STREAM_INTERFACE"
-
-    /** The paired endpoint carries implicit feedback (usage type 10). */
-    public const val IMPLICIT_FEEDBACK: String = "IMPLICIT_FEEDBACK"
-
-    /** The second endpoint of an asynchronous alt is not a valid feedback pipe. */
-    public const val INVALID_SYNC_PIPE: String = "INVALID_SYNC_PIPE"
-
-    /** The alt's first endpoint is not isochronous. */
-    public const val DATA_ENDPOINT_NOT_ISOCHRONOUS: String = "DATA_ENDPOINT_NOT_ISOCHRONOUS"
+    /** The alt has endpoints but none is an OUT isochronous endpoint that is not a feedback endpoint. */
+    public const val NO_OUT_DATA_ENDPOINT: String = "NO_OUT_DATA_ENDPOINT"
 
     /** A Format Type field is outside the range the specifications allow. */
     public const val FORMAT_FIELD_OUT_OF_RANGE: String = "FORMAT_FIELD_OUT_OF_RANGE"
 
-    /** A Format Type descriptor is shorter than its own count fields require. */
+    /** A Format Type descriptor is shorter than the fixed part of its layout. */
     public const val FORMAT_TRUNCATED: String = "FORMAT_TRUNCATED"
-
-    /** The class-specific AS_GENERAL descriptor is too short to hold the fields the alt needs. */
-    public const val AS_GENERAL_TRUNCATED: String = "AS_GENERAL_TRUNCATED"
-
-    /** One service interval of the data endpoint would carry more than 3072 bytes. */
-    public const val BYTES_PER_INTERVAL: String = "BYTES_PER_INTERVAL"
-
-    /** The feedback endpoint's `bInterval` is outside 1..16. */
-    public const val FEEDBACK_INTERVAL: String = "FEEDBACK_INTERVAL"
-
-    /** A Format Type descriptor of a type the library does not read: `FORMAT_TYPE_<n>`. */
-    public fun formatType(n: Int): String = "FORMAT_TYPE_$n"
 }
 
 /** The audio class release an [AudioFunction] follows. */
 public enum class UacVersion { UAC1, UAC2 }
 
-/** One audio function: an AudioControl interface, its entities and its AudioStreaming interfaces. */
+/**
+ * One audio function: an AudioControl interface, its entities and its AudioStreaming interfaces.
+ * [version] is [UacVersion.UAC2] when the header's `bcdADC` is 0x0200 or more and [UacVersion.UAC1]
+ * otherwise, including when there is no header.
+ */
 public data class AudioFunction(
+    /** The first AudioControl interface number, or -1 when the configuration has none. */
     public val controlInterface: Int,
     public val version: UacVersion,
-    /** The header's `bcdADC` field. */
+    /** The header's `bcdADC` field, 0 when there is no header. */
     public val bcdAdc: Int,
     public val entities: List<AcEntity>,
     public val streams: List<StreamInterface>,
@@ -188,10 +160,14 @@ public data class SignalUnit(
 /** The clock kind of a [ClockSource] (UAC2 Table 4-6, `bmAttributes` D1..0). */
 public enum class ClockType { EXTERNAL, INTERNAL_FIXED, INTERNAL_VARIABLE, INTERNAL_PROGRAMMABLE }
 
-/** Clock Source (UAC2 Table 4-6). */
+/**
+ * Clock Source (UAC2 Table 4-6), registered from 4 bytes. [type] is null and [syncedToSof] false
+ * below 5 bytes; both controls are [ControlPresence.ABSENT] below 6 bytes; [associatedTerminal] is
+ * null below 7 bytes.
+ */
 public data class ClockSource(
     override val id: Int,
-    public val type: ClockType,
+    public val type: ClockType?,
     public val syncedToSof: Boolean,
     public val frequencyControl: ControlPresence,
     public val validityControl: ControlPresence,
@@ -205,7 +181,7 @@ public data class ClockSelector(
     public val selectorControl: ControlPresence,
 ) : AcEntity
 
-/** Clock Multiplier (UAC2 Table 4-8). */
+/** Clock Multiplier (UAC2 Table 4-8), registered from 5 bytes; both controls are absent below 6 bytes. */
 public data class ClockMultiplier(
     override val id: Int,
     public val sourceId: Int,
@@ -238,33 +214,36 @@ public data class StreamAlt(
     public val isIdle: Boolean get() = endpoints.isEmpty()
 }
 
-/** The class-specific AS_GENERAL descriptor. */
+/**
+ * The class-specific AS_GENERAL descriptor. Every field after [terminalLink] is present only when
+ * the descriptor is long enough to hold it; the descriptor is never rejected for being short.
+ */
 public sealed interface AsGeneral {
+    /** `bTerminalLink`, read from 4 bytes. */
     public val terminalLink: Int
 
-    /** UAC1 Table 4-19: `wFormatTag` is the format the alt carries. */
+    /** UAC1 Table 4-19; [delay] needs 5 bytes and [formatTag] 7. */
     public data class Uac1(
         override val terminalLink: Int,
-        public val delay: Int,
-        public val formatTag: Int,
+        public val delay: Int?,
+        public val formatTag: Int?,
     ) : AsGeneral
 
     /**
-     * UAC2 Table 4-27. [bmFormats] is the format bitmap as an unsigned value; bit 31 selects raw
-     * data (the container DSD travels in). The descriptor is accepted from 10 bytes: [channels]
-     * (byte 10) is null when it is absent, and [channelConfig] (bytes 11-14) is null when it is
-     * incomplete.
+     * UAC2 Table 4-27. [bmFormats] (bytes 6-9, an unsigned value) needs 10 bytes; bit 31 selects
+     * raw data, the container DSD travels in. [channels] (byte 10) needs 11 bytes and
+     * [channelConfig] (bytes 11-14) needs 15.
      */
     public data class Uac2(
         override val terminalLink: Int,
-        public val controls: Int,
-        public val formatType: Int,
-        public val bmFormats: Long,
+        public val controls: Int?,
+        public val formatType: Int?,
+        public val bmFormats: Long?,
         public val channels: Int?,
         public val channelConfig: Long?,
     ) : AsGeneral {
         /** True when the alt carries Type I raw data. */
-        public val rawData: Boolean get() = (bmFormats and RAW_DATA_BIT) != 0L
+        public val rawData: Boolean get() = bmFormats != null && (bmFormats and RAW_DATA_BIT) != 0L
 
         public companion object {
             public const val RAW_DATA_BIT: Long = 0x8000_0000L
@@ -272,49 +251,48 @@ public sealed interface AsGeneral {
     }
 }
 
-/** Format Type I and III share one layout; the others are reported, not parsed. */
-public enum class FormatKind { TYPE_I, TYPE_III }
-
-/** The sampling frequencies a UAC1 Format Type descriptor declares. */
-public sealed interface SampleRates {
-    /** `bSamFreqType` = n: n discrete rates. */
-    public data class Discrete(public val rates: List<Int>) : SampleRates
-
-    /** `bSamFreqType` = 0: any rate from [minHz] to [maxHz]. */
-    public data class Continuous(public val minHz: Int, public val maxHz: Int) : SampleRates
-}
+/**
+ * The sampling frequencies a UAC1 Format Type descriptor declares: the [discrete] rates it lists
+ * (`bSamFreqType` = n, kept when inside 8000..6000000 Hz) and, when a descriptor of the alt gave
+ * `bSamFreqType` = 0 with a range, that [continuous] range (any rate from first to last). An alt
+ * with both declares the union.
+ */
+public data class SampleRates(
+    public val discrete: List<Int>,
+    public val continuous: IntRange?,
+)
 
 /** The Format Type descriptor of an alt. */
 public sealed interface AltFormat {
     /**
-     * A Type I or Type III format. [channels] is null when the descriptors do not state it (a UAC2
-     * alt without AS_GENERAL). [rates] is set only for UAC1; UAC2 rates come from the clock.
-     * [rawData] is set when the alt carries Type I raw data (UAC2 `bmFormats` bit 31).
+     * A format read with the Type I layout, whatever its `bFormatType`: [formatType] is the raw
+     * value and only [rawData] marks raw data. [channels] is the number of channels; for UAC2 it is
+     * the AS_GENERAL channel byte when that byte, read before the Format Type descriptor of the
+     * alt, is 1..16, and otherwise 2 with [channelsAssumed] set. [rates] is set only for UAC1; UAC2
+     * rates come from the clock. [rawData] is set when the alt's AS_GENERAL `bmFormats` has bit
+     * 31 set, wherever that descriptor sits in the alt.
      */
     public data class Typed(
-        public val kind: FormatKind,
-        public val channels: Int?,
+        public val formatType: Int,
+        public val channels: Int,
+        public val channelsAssumed: Boolean,
         public val subslotBytes: Int,
         public val bitResolution: Int,
         public val rates: SampleRates?,
         public val rawData: Boolean,
     ) : AltFormat
 
-    /** A format the library does not read; [code] is one of [UnsupportedCodes]. */
+    /** A format whose fixed fields are missing or out of range; [code] is one of [UnsupportedCodes]. */
     public data class Unsupported(public val code: String) : AltFormat
 }
 
-/** Endpoint synchronisation type (`bmAttributes` D3..2). */
+/** Endpoint synchronization type (`bmAttributes` D3..2). */
 public enum class SyncType { NONE, ASYNCHRONOUS, ADAPTIVE, SYNCHRONOUS }
-
-/** Which way an endpoint carries audio, from the host's side. */
-public enum class StreamDirection { PLAYBACK, CAPTURE }
 
 /**
  * One standard endpoint descriptor, walked from its bytes. [classSpecific] is set on an alt's
- * first (data) endpoint only: it is the class-specific endpoint descriptor found where the Linux
- * driver looks for it (`sound/usb/stream.c` lines 585-620): after the first endpoint, else after
- * the second, else among the interface's descriptors before the first endpoint.
+ * playback data endpoint only: it is the last class-specific endpoint descriptor of the alt,
+ * wherever in the alt it sits.
  *
  * [wMaxPacketSizeRaw] is the undecoded field. The bytes one service interval can carry depend on
  * the bus speed and are derived only by [io.github.magosvox.libuac.geometry.UsbGeometry].
@@ -360,8 +338,8 @@ public data class Endpoint(
  * The class-specific AS isochronous audio data endpoint descriptor (UAC1 Table 4-21; UAC2
  * Table 4-34).
  *
- * [samplingFrequencyControl] is UAC1 `bmAttributes` D0 and is false for UAC2, which has no
- * endpoint sampling control. [maxPacketsOnly] is D7. [pitchControl] is UAC1 D1 or the UAC2
+ * [samplingFrequencyControl] is `bmAttributes` D0, read the same way for both releases (only UAC1
+ * defines it; the UAC2 clock sets the rate). [maxPacketsOnly] is D7. [pitchControl] is UAC1 D1 or the UAC2
  * `bmControls` D1..0 pair; the overrun and underrun controls are UAC2 only. The lock delay
  * fields read 0 (units undefined) when the descriptor is too short to hold them.
  */
@@ -382,25 +360,25 @@ public sealed interface EndpointPath {
     public data object Idle : EndpointPath
 
     /**
-     * The alt streams over [data]. [feedback] and [flags] state how the data endpoint is paced.
+     * The alt plays over [data], the last OUT isochronous endpoint that is not a feedback
+     * endpoint. [feedback] and [flags] state how it is paced.
      */
     public data class Streaming(
         public val data: Endpoint,
-        public val direction: StreamDirection,
         public val feedback: Feedback,
         public val flags: Set<AltFlag>,
     ) : EndpointPath
 
-    /** The alt's endpoints are not modelled; [code] is one of [UnsupportedCodes]. */
+    /** The alt has endpoints but no playback data endpoint; [code] is one of [UnsupportedCodes]. */
     public data class Unsupported(public val code: String) : EndpointPath
 }
 
-/** How an alt's data endpoint is paced. */
+/**
+ * The feedback endpoint of an alt: the last IN isochronous endpoint with usage type 1 or 2, unless
+ * a UAC1 data endpoint names another IN isochronous endpoint of the alt in its `bSynchAddress`.
+ */
 public sealed interface Feedback {
-    /**
-     * An asynchronous data endpoint paired with an explicit feedback endpoint. [bRefresh] is
-     * present only for the 9-byte UAC1 form.
-     */
+    /** [bInterval] is at least 1; [bRefresh] is present only for the 9-byte UAC1 form. */
     public data class Explicit(
         public val address: Int,
         public val wMaxPacketSizeRaw: Int,
@@ -408,34 +386,15 @@ public sealed interface Feedback {
         public val bRefresh: Int?,
     ) : Feedback
 
-    /** No feedback endpoint: pacing is nominal. */
+    /** No feedback endpoint. */
     public data object None : Feedback
-
-    /** A feedback arrangement the library does not support; [code] is one of [UnsupportedCodes]. */
-    public data class Unsupported(public val code: String) : Feedback
 }
 
-/** An observation about an alt that is not an error in the model but that a caller should know. */
+/** An observation about an alt that a caller may want to log. */
 public sealed interface AltFlag {
     /** An asynchronous data endpoint with no feedback endpoint. */
     public data object AsyncWithoutFeedback : AltFlag
 
-    /** The descriptor breaks the class specification; [kind] says how. */
-    public data class SpecViolation(public val kind: SpecViolationKind) : AltFlag
-}
-
-/** The specification violations the model names. */
-public enum class SpecViolationKind {
-    /** A data endpoint declares synchronisation type "none" (UAC2 Table 4-33 allows only async, adaptive or synchronous). */
-    SYNC_NONE,
-
-    /**
-     * The paired feedback endpoint's attributes break the class specification: UAC2 requires
-     * synchronisation type 00 and usage type 01 (Table 4-35), UAC1 reserves the synchronisation
-     * bits (Table 4-22), and the endpoint must be an IN endpoint.
-     */
-    FEEDBACK_ATTRIBUTES,
-
-    /** An OUT data endpoint declares usage type 10, which belongs to an IN endpoint (UAC2 Table 4-33). */
-    DATA_ENDPOINT_USAGE,
+    /** A data endpoint declares synchronization type "none" (UAC2 Table 4-33 allows only asynchronous, adaptive or synchronous). */
+    public data object SyncNone : AltFlag
 }

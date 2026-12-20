@@ -19,98 +19,96 @@ import org.junit.Test
  */
 class UsbGeometryTest {
 
-    // ---- datainterval and packets per second ----
+    // ---- packets per second (reference UsbIsoMath.kt:45-55, 110-119) ----
 
     @Test
-    fun `full speed is always one packet per millisecond whatever bInterval says`() {
-        for (bInterval in listOf(0, 1, 2, 3, 4, 5, 8, 255)) {
-            val g = UsbGeometry.of(UsbSpeed.FULL, bInterval, 200)
-            assertEquals("bInterval $bInterval", 0, g.datainterval)
-            assertEquals("bInterval $bInterval", 1000, g.packetRateHz)
-        }
-    }
-
-    @Test
-    fun `high speed bInterval 1 to 4 gives datainterval bInterval minus 1`() {
-        val expected = mapOf(1 to (0 to 8000), 2 to (1 to 4000), 3 to (2 to 2000), 4 to (3 to 1000))
+    fun `high speed packet rate is 8000 over 2 to the bInterval minus 1, for bInterval 1 to 16`() {
+        val expected = mapOf(1 to 8000, 2 to 4000, 3 to 2000, 4 to 1000, 5 to 500, 6 to 250, 7 to 125, 8 to 62, 9 to 31, 10 to 15, 11 to 7, 12 to 3, 13 to 1)
         for ((bInterval, want) in expected) {
-            val g = UsbGeometry.of(UsbSpeed.HIGH, bInterval, 200)
-            assertEquals("bInterval $bInterval datainterval", want.first, g.datainterval)
-            assertEquals("bInterval $bInterval packets/s", want.second, g.packetRateHz)
+            assertEquals("bInterval $bInterval", want, UsbGeometry.of(UsbSpeed.HIGH, bInterval, 200).packetRateHz)
         }
     }
 
     @Test
-    fun `high speed bInterval outside 1 to 4 gives datainterval 0`() {
-        for (bInterval in listOf(0, 5, 6, 16, 255)) {
-            val g = UsbGeometry.of(UsbSpeed.HIGH, bInterval, 200)
-            assertEquals("bInterval $bInterval", 0, g.datainterval)
-            assertEquals("bInterval $bInterval", 8000, g.packetRateHz)
+    fun `full speed packet rate is 1000 over bInterval, for bInterval 1 to 16`() {
+        val expected = mapOf(1 to 1000, 2 to 500, 3 to 333, 4 to 250, 5 to 200, 8 to 125, 10 to 100, 16 to 62)
+        for ((bInterval, want) in expected) {
+            assertEquals("bInterval $bInterval", want, UsbGeometry.of(UsbSpeed.FULL, bInterval, 200).packetRateHz)
         }
     }
 
-    // ---- wMaxPacketSize decoding ----
+    @Test
+    fun `a bInterval outside 1 to 16 never fits, at either speed`() {
+        for (speed in UsbSpeed.entries) {
+            for (bInterval in listOf(17, 255)) {
+                assertFalse("$speed bInterval $bInterval", UsbGeometry.of(speed, bInterval, 0x07FF).fits(8_000, 4))
+            }
+        }
+    }
 
     @Test
-    fun `at full speed the multiplier bits are not read as extra transactions`() {
+    fun `a bInterval of zero is read as one`() {
+        for (speed in UsbSpeed.entries) assertEquals(UsbGeometry.of(speed, 1, 192).packetRateHz, UsbGeometry.of(speed, 0, 192).packetRateHz)
+    }
+
+    @Test
+    fun `a high speed bInterval of 14 to 16 floors the packet rate to zero and never fits`() {
+        for (bInterval in 14..16) {
+            assertFalse("bInterval $bInterval", UsbGeometry.of(UsbSpeed.HIGH, bInterval, 0x07FF).fits(8_000, 4))
+        }
+    }
+
+    // ---- wMaxPacketSize decoding (reference DescriptorScanner.kt:1201-1205) ----
+
+    @Test
+    fun `payload times bits 12 to 11 plus one at every speed`() {
         val raw = (0b10 shl 11) or 200
-        val g = UsbGeometry.of(UsbSpeed.FULL, 1, raw)
-        assertEquals(200, g.payloadBytes)
-        assertEquals(1, g.transactionsPerInterval)
-        assertEquals(200, g.bytesPerInterval)
-        assertEquals(raw, g.wMaxPacketSizeRaw)
+        for (speed in UsbSpeed.entries) {
+            val g = UsbGeometry.of(speed, 1, raw)
+            assertEquals("$speed", 600, g.maxPacketBytes)
+            assertEquals(raw, g.wMaxPacketSizeRaw)
+        }
     }
 
     @Test
-    fun `at high speed bits 12 to 11 add transactions per microframe`() {
-        val none = UsbGeometry.of(UsbSpeed.HIGH, 1, 0x0400)
-        val one = UsbGeometry.of(UsbSpeed.HIGH, 1, (0b01 shl 11) or 0x0400)
-        val two = UsbGeometry.of(UsbSpeed.HIGH, 1, (0b10 shl 11) or 0x0400)
-        assertEquals(1, none.transactionsPerInterval)
-        assertEquals(2, one.transactionsPerInterval)
-        assertEquals(3, two.transactionsPerInterval)
-        assertEquals(1024, none.payloadBytes)
-        assertEquals(1024, none.bytesPerInterval)
-        assertEquals(2048, one.bytesPerInterval)
-        assertEquals(3072, two.bytesPerInterval)
+    fun `bits 12 to 11 give one to four transactions`() {
+        assertEquals(1024, UsbGeometry.decodeMaxPacketBytes(0x0400))
+        assertEquals(2048, UsbGeometry.decodeMaxPacketBytes((0b01 shl 11) or 0x0400))
+        assertEquals(3072, UsbGeometry.decodeMaxPacketBytes((0b10 shl 11) or 0x0400))
+        assertEquals(4096, UsbGeometry.decodeMaxPacketBytes((0b11 shl 11) or 0x0400))
     }
 
     @Test
     fun `payload is bits 10 to 0 only`() {
-        val g = UsbGeometry.of(UsbSpeed.HIGH, 1, 0xFFFF)
-        assertEquals(0x07FF, g.payloadBytes)
+        assertEquals(0x07FF * 4, UsbGeometry.decodeMaxPacketBytes(0xFFFF))
+        assertEquals(0, UsbGeometry.decodeMaxPacketBytes(0x0800))
     }
 
-    // ---- bytes per service interval ----
+    // ---- packet sizes (reference UsbIsoMath.kt:73-100) ----
 
     @Test
-    fun `full speed 44100 Hz stereo 16-bit alternates 176 and 180 byte packets`() {
+    fun `full speed 44100 Hz stereo 16-bit has a 45-frame larger packet and fits 180 bytes`() {
         val g = UsbGeometry.of(UsbSpeed.FULL, 1, 192)
-        assertEquals(44 * 4, g.floorPacketBytes(44100, 4))
         assertEquals(45 * 4, g.ceilPacketBytes(44100, 4))
         assertTrue(g.fits(44100, 4))
+        assertFalse(UsbGeometry.of(UsbSpeed.FULL, 1, 179).fits(44100, 4))
     }
 
     @Test
     fun `full speed 48000 Hz stereo 24-bit needs exactly 288 bytes`() {
-        assertEquals(288, UsbGeometry.of(UsbSpeed.FULL, 1, 288).floorPacketBytes(48000, 6))
         assertEquals(288, UsbGeometry.of(UsbSpeed.FULL, 1, 288).ceilPacketBytes(48000, 6))
         assertTrue(UsbGeometry.of(UsbSpeed.FULL, 1, 288).fits(48000, 6))
         assertFalse(UsbGeometry.of(UsbSpeed.FULL, 1, 287).fits(48000, 6))
     }
 
     @Test
-    fun `high speed 44100 Hz at eight packets per second thousand uses 5 or 6 frames`() {
-        val g = UsbGeometry.of(UsbSpeed.HIGH, 1, 0x0100)
-        assertEquals(5 * 8, g.floorPacketBytes(44100, 8))
-        assertEquals(6 * 8, g.ceilPacketBytes(44100, 8))
+    fun `high speed 44100 Hz has a 6-frame larger packet`() {
+        assertEquals(6 * 8, UsbGeometry.of(UsbSpeed.HIGH, 1, 0x0100).ceilPacketBytes(44100, 8))
     }
 
     @Test
-    fun `an exact multiple has equal floor and ceiling`() {
-        val g = UsbGeometry.of(UsbSpeed.HIGH, 1, 0x0100)
-        assertEquals(g.floorPacketBytes(96000, 8), g.ceilPacketBytes(96000, 8))
-        assertEquals(12 * 8, g.ceilPacketBytes(96000, 8))
+    fun `an exact multiple has no extra frame in its larger packet`() {
+        assertEquals(12 * 8, UsbGeometry.of(UsbSpeed.HIGH, 1, 0x0100).ceilPacketBytes(96000, 8))
     }
 
     @Test
@@ -124,12 +122,19 @@ class UsbGeometryTest {
     }
 
     @Test
-    fun `fits compares the ceiling with the whole service interval at high speed`() {
+    fun `fits compares the larger packet with the decoded maximum, extra transactions included`() {
         // 192 kHz, 8-byte frames: 24 frames = 192 bytes per 125 us packet
         assertTrue(UsbGeometry.of(UsbSpeed.HIGH, 1, 192).fits(192000, 8))
         assertFalse(UsbGeometry.of(UsbSpeed.HIGH, 1, 191).fits(192000, 8))
-        // The same endpoint advertising one extra transaction doubles the room.
         assertTrue(UsbGeometry.of(UsbSpeed.HIGH, 1, (0b01 shl 11) or 100).fits(192000, 8))
+        assertTrue(UsbGeometry.of(UsbSpeed.FULL, 1, (0b01 shl 11) or 100).fits(48000, 4))
+    }
+
+    @Test
+    fun `a rate or frame size at or below zero never fits`() {
+        assertFalse(UsbGeometry.of(UsbSpeed.HIGH, 1, 0x0400).fits(0, 4))
+        assertFalse(UsbGeometry.of(UsbSpeed.HIGH, 1, 0x0400).fits(48000, 0))
+        assertFalse(UsbGeometry.of(UsbSpeed.HIGH, 1, 0x0400).fits(-1, 4))
     }
 
     // ---- inputs ----
@@ -138,31 +143,14 @@ class UsbGeometryTest {
     fun `speed is an input and the same descriptor values give different geometry per speed`() {
         val full = UsbGeometry.of(UsbSpeed.FULL, 4, 0x0200)
         val high = UsbGeometry.of(UsbSpeed.HIGH, 4, 0x0200)
-        assertEquals(1000, full.packetRateHz)
+        assertEquals(250, full.packetRateHz)
         assertEquals(1000, high.packetRateHz)
-        assertEquals(0, full.datainterval)
-        assertEquals(3, high.datainterval)
         assertEquals(UsbSpeed.FULL, full.speed)
         assertEquals(UsbSpeed.HIGH, high.speed)
     }
 
     @Test(expected = IllegalArgumentException::class)
-    fun `bInterval above 255 is rejected`() {
-        UsbGeometry.of(UsbSpeed.HIGH, 256, 100)
-    }
-
-    @Test(expected = IllegalArgumentException::class)
-    fun `a negative bInterval is rejected`() {
-        UsbGeometry.of(UsbSpeed.HIGH, -1, 100)
-    }
-
-    @Test(expected = IllegalArgumentException::class)
     fun `wMaxPacketSize above 16 bits is rejected`() {
         UsbGeometry.of(UsbSpeed.HIGH, 1, 0x1_0000)
-    }
-
-    @Test(expected = IllegalArgumentException::class)
-    fun `a zero rate is rejected`() {
-        UsbGeometry.of(UsbSpeed.HIGH, 1, 100).floorPacketBytes(0, 4)
     }
 }

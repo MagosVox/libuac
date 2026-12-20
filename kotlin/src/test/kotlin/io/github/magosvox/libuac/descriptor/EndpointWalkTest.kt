@@ -8,7 +8,9 @@
 package io.github.magosvox.libuac.descriptor
 
 import io.github.magosvox.libuac.support.Desc
+import io.github.magosvox.libuac.support.altOf
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,7 +36,7 @@ class EndpointWalkTest {
     )
 
     private fun endpointsOf(head: ByteArray, alt: ByteArray) =
-        parseConfiguration(head + alt).functions.single().alt(1, 1)!!.endpoints
+        parseConfiguration(head + alt).function!!.altOf(1, 1)!!.endpoints
 
     @Test
     fun `UAC1 nine-byte data endpoint keeps bLength bRefresh and bSynchAddress`() {
@@ -76,7 +78,7 @@ class EndpointWalkTest {
     }
 
     @Test
-    fun `endpoints keep descriptor order and each takes its own class-specific descriptor`() {
+    fun `endpoints keep descriptor order and the class-specific descriptor is on the data endpoint`() {
         val endpoints = endpointsOf(
             uac2Head,
             uac2Alt(
@@ -125,39 +127,57 @@ class EndpointWalkTest {
     fun `a descriptor that runs past the end of the bytes stops the walk without a crash`() {
         val truncated = (uac2Head + uac2Alt(Desc.endpoint7(0x01, Desc.ISO_ASYNC_DATA, 100, 1))).copyOf().let { it.copyOf(it.size - 3) }
         val config = parseConfiguration(truncated)
-        assertEquals(1, config.functions.size)
+        assertNotNull(config.function)
     }
 
     @Test
     fun `a zero bLength stops the walk without a crash or a loop`() {
         val config = parseConfiguration(uac2Head + Desc.bytes(0, 0, 0, 0))
-        assertEquals(1, config.functions.size)
+        assertNotNull(config.function)
     }
 
     @Test
     fun `an empty byte array parses to an empty model`() {
         val config = parseConfiguration(ByteArray(0))
-        assertTrue(config.functions.isEmpty())
+        assertNull(config.function)
         assertNull(config.device)
     }
 
     // ---- where the class-specific endpoint descriptor is found ----
 
-    private fun classSpecificOf(alt: ByteArray) = endpointsOf(uac2Head, alt).first().classSpecific
+    private fun dataOf(alt: ByteArray) = endpointsOf(uac2Head, alt).first { it.address == 0x01 }
 
     @Test
-    fun `a class-specific descriptor after the data endpoint belongs to it`() {
-        val cs = classSpecificOf(
+    fun `a class-specific descriptor on a UAC2 alt belongs to the data endpoint wherever it sits`() {
+        val after = dataOf(uac2Alt(Desc.endpoint7(0x01, Desc.ISO_ASYNC_DATA, 392, 1), Desc.csEndpoint2(bmAttributes = 0x80)))
+        val last = dataOf(
             uac2Alt(
-                Desc.endpoint7(0x01, Desc.ISO_ASYNC_DATA, 392, 1), Desc.csEndpoint2(bmAttributes = 0x80),
-                Desc.endpoint7(0x81, Desc.ISO_FEEDBACK, 4, 4),
+                Desc.endpoint7(0x01, Desc.ISO_ASYNC_DATA, 392, 1), Desc.endpoint7(0x81, Desc.ISO_FEEDBACK, 4, 4),
+                Desc.csEndpoint2(bmAttributes = 0x80),
             ),
         )
-        assertTrue(cs!!.maxPacketsOnly)
+        val before = dataOf(
+            Desc.blob(
+                Desc.asInterface(1, 1, 1, protocol = 0x20), Desc.asGeneral2(1), Desc.format2(4, 24),
+                Desc.csEndpoint2(bmAttributes = 0x80), Desc.endpoint7(0x01, Desc.ISO_ADAPTIVE_DATA, 392, 1),
+            ),
+        )
+        for (data in listOf(after, last, before)) assertTrue(data.classSpecific!!.maxPacketsOnly)
     }
 
     @Test
-    fun `a class-specific descriptor after the second endpoint is used when none follows the first`() {
+    fun `the last class-specific descriptor of the alt is the one kept`() {
+        val data = dataOf(
+            uac2Alt(
+                Desc.endpoint7(0x01, Desc.ISO_ASYNC_DATA, 392, 1), Desc.csEndpoint2(bmAttributes = 0x80),
+                Desc.endpoint7(0x81, Desc.ISO_FEEDBACK, 4, 4), Desc.csEndpoint2(bmAttributes = 0x00),
+            ),
+        )
+        assertEquals(false, data.classSpecific!!.maxPacketsOnly)
+    }
+
+    @Test
+    fun `the feedback endpoint never carries the class-specific descriptor`() {
         val endpoints = endpointsOf(
             uac2Head,
             uac2Alt(
@@ -165,31 +185,6 @@ class EndpointWalkTest {
                 Desc.endpoint7(0x81, Desc.ISO_FEEDBACK, 4, 4), Desc.csEndpoint2(bmAttributes = 0x80),
             ),
         )
-        assertTrue(endpoints[0].classSpecific!!.maxPacketsOnly)
-        assertNull(endpoints[1].classSpecific)
-    }
-
-    @Test
-    fun `a class-specific descriptor placed before the endpoint is used when none follows`() {
-        val cs = classSpecificOf(
-            Desc.blob(
-                Desc.asInterface(1, 1, 1, protocol = 0x20), Desc.asGeneral2(1), Desc.format2(4, 24),
-                Desc.csEndpoint2(bmAttributes = 0x80), Desc.endpoint7(0x01, Desc.ISO_ADAPTIVE_DATA, 392, 1),
-            ),
-        )
-        assertTrue(cs!!.maxPacketsOnly)
-    }
-
-    @Test
-    fun `the one after the first endpoint wins over the others`() {
-        val cs = classSpecificOf(
-            Desc.blob(
-                Desc.asInterface(1, 1, 2, protocol = 0x20), Desc.asGeneral2(1), Desc.format2(4, 24),
-                Desc.csEndpoint2(bmAttributes = 0x00),
-                Desc.endpoint7(0x01, Desc.ISO_ASYNC_DATA, 392, 1), Desc.csEndpoint2(bmAttributes = 0x80),
-                Desc.endpoint7(0x81, Desc.ISO_FEEDBACK, 4, 4), Desc.csEndpoint2(bmAttributes = 0x00),
-            ),
-        )
-        assertTrue(cs!!.maxPacketsOnly)
+        assertNull(endpoints.first { it.address == 0x81 }.classSpecific)
     }
 }

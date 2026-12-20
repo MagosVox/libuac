@@ -16,7 +16,7 @@ import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-/** The claim, transfer, release bracket and the lock that serialises it. */
+/** The claim, transfer, release bracket and the lock that serializes it. */
 class PortSessionTest {
 
     @Test

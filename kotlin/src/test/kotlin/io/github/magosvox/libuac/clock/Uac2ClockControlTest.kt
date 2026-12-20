@@ -63,7 +63,8 @@ class Uac2ClockControlTest {
         assertEquals(ClockValidPollResult.TIMED_OUT_UNKNOWN, poll(port))
         assertEquals(pollsInBudget, port.transfers.size)
         assertEquals(pollsInBudget, port.time.sleeps.size)
-        assertEquals(List(pollsInBudget) { 2 }, port.releases)
+        assertEquals(listOf(2 to true), port.claims)
+        assertEquals(listOf(2), port.releases)
     }
 
     @Test
@@ -119,13 +120,17 @@ class Uac2ClockControlTest {
     }
 
     @Test
-    fun `each poll read is its own forced claim bracket and the pause falls between brackets`() {
+    fun `the whole poll is one forced claim bracket, with its pauses inside it`() {
+        // one claim, the loop and its sleeps, release in finally
         val port = scripted(stall, stall, locked)
         poll(port, ac = 3)
-        assertEquals(List(3) { 3 to true }, port.claims)
-        assertEquals(List(3) { 3 }, port.releases)
+        assertEquals(listOf(3 to true), port.claims)
+        assertEquals(listOf(3), port.releases)
         val events = port.events
-        assertEquals("release(3)", events[events.indexOf("sleep(25)") - 1])
+        assertEquals("claim(3,force=true)", events.first())
+        assertEquals("release(3)", events.last())
+        assertEquals(2, events.count { it == "sleep(25)" })
+        assertEquals(1, events.count { it.startsWith("release") })
     }
 
     // ---- wall-clock bound ----
@@ -229,13 +234,14 @@ class Uac2ClockControlTest {
     // ---- selectors ----
 
     @Test
-    fun `selector requests go out in order, each in its own forced bracket`() {
+    fun `selector requests go out in order inside one forced bracket`() {
         val port = FakePort(responder = { t, _ -> t.length })
         val result = ClockSelectorControl.apply(port.session(), listOf(SelectorControl(12, 2), SelectorControl(13, 1)), acInterface = 2)
-        assertEquals(SelectorApplyResult(2, null), result)
+        assertEquals(SelectorApplyResult(2, 0, true), result)
         assertTrue(result.ok)
-        assertEquals(listOf(2 to true, 2 to true), port.claims)
-        assertEquals(listOf(2, 2), port.releases)
+        assertEquals(listOf(2 to true), port.claims)
+        assertEquals(listOf(2), port.releases)
+        assertEquals(listOf("claim(2,force=true)", "xfer", "xfer", "release(2)"), port.events.map { if (it.startsWith("xfer")) "xfer" else it })
         val sent: List<Transfer> = port.transfers
         assertEquals(listOf(0x21, 0x21), sent.map { it.requestType })
         assertEquals(listOf((12 shl 8) or 2, (13 shl 8) or 2), sent.map { it.index })
@@ -244,28 +250,18 @@ class Uac2ClockControlTest {
     }
 
     @Test
-    fun `the first failed selector request stops the sequence`() {
+    fun `the first failed selector request stops the sequence and is counted as issued`() {
         val port = FakePort(responder = { _, _ -> -1 })
         val result = ClockSelectorControl.apply(port.session(), listOf(SelectorControl(12, 2), SelectorControl(13, 1)), 2)
-        assertEquals(SelectorApplyResult(issued = 1, failure = ControlOutcome.TransferFailed(-1)), result)
+        assertEquals(SelectorApplyResult(issued = 1, failed = 1, ok = false), result)
         assertEquals(1, port.transfers.size)
         assertEquals(listOf(2), port.releases)
     }
 
     @Test
-    fun `selector read is GET_CUR of selector control 1 with one byte`() {
-        val port = FakePort(responder = { _, buffer -> reply(buffer, 2) })
-        assertEquals(ControlOutcome.Answered(2, 1), ClockSelectorControl.read(port.session(), 12, 2))
-        val t = port.transfers.single()
-        assertEquals(listOf(0xA1, 0x01, 0x0100, (12 shl 8) or 2, 1, 1000), listOf(t.requestType, t.request, t.value, t.index, t.length, t.timeoutMs))
-        assertEquals(ControlOutcome.TransferFailed(-1), ClockSelectorControl.read(FakePort().session(), 12, 2))
-        assertEquals(ControlOutcome.TransferFailed(0), ClockSelectorControl.read(FakePort(responder = { _, _ -> 0 }).session(), 12, 2))
-    }
-
-    @Test
     fun `no selectors means no claim at all`() {
         val port = FakePort()
-        assertEquals(SelectorApplyResult(0, null), ClockSelectorControl.apply(port.session(), emptyList(), 2))
+        assertEquals(SelectorApplyResult(0, 0, true), ClockSelectorControl.apply(port.session(), emptyList(), 2))
         assertTrue(port.events.isEmpty())
     }
 
@@ -273,8 +269,9 @@ class Uac2ClockControlTest {
     fun `a failed claim sends no selector request and is not ok`() {
         val port = FakePort(claimResult = false)
         val result = ClockSelectorControl.apply(port.session(), listOf(SelectorControl(12, 1)), 2)
-        assertEquals(SelectorApplyResult(0, ControlOutcome.ClaimFailed(2)), result)
+        assertEquals(SelectorApplyResult(0, 0, false), result)
         assertFalse(result.ok)
+        assertTrue(port.releases.isEmpty())
         assertTrue(port.transfers.isEmpty())
     }
 }

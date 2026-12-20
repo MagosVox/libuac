@@ -83,106 +83,83 @@ internal object ClockSourceControl {
     /**
      * Polls the Clock Valid Control (selector 0x02, one byte, bit 0 = valid; UAC2 Layout 1) until
      * the clock reports locked or [ConfiguratorDefaults.CLOCK_VALID_POLL_BUDGET_MS] has passed.
-     * [present] is the descriptor's declaration of the control; when false nothing is sent.
+     * [present] is the descriptor's declaration of the control; when false nothing is claimed or sent.
      *
-     * Each read is its own claim bracket; the pause between reads is taken outside the lock. A
-     * failed claim on the first read gives [ClockValidPollResult.UNSUPPORTED]; on a later read it
-     * counts as no answer. A real answer outranks a stall or an empty one in the final result.
+     * One claim of the Audio Control interface covers the whole poll, pauses included, and the port
+     * lock is held throughout; the interface is released at the end whatever happens. A failed claim
+     * gives [ClockValidPollResult.UNSUPPORTED]. A transfer of 1 or more bytes is an answer (bit 0
+     * decides); a negative result is a stall and an empty one is no information; both are polled
+     * through. A real answer outranks stalls and empty answers in the final result.
      */
     fun pollValid(session: PortSession, present: Boolean, clockSourceId: Int, acInterface: Int): ClockValidPollResult {
         if (!present) return ClockValidPollResult.UNSUPPORTED
-        var sawLocked = false
-        var sawNotLocked = false
-        val start = session.clock.nowMs()
-        // The time budget is the real bound; the iteration cap only guards a clock that never advances.
-        val maxIterations =
-            (ConfiguratorDefaults.CLOCK_VALID_POLL_BUDGET_MS / ConfiguratorDefaults.CLOCK_VALID_POLL_INTERVAL_MS).toInt() * 4
-        var iterations = 0
-        while (session.clock.nowMs() - start < ConfiguratorDefaults.CLOCK_VALID_POLL_BUDGET_MS && iterations < maxIterations) {
+        return session.bracket(acInterface, onClaimFailed = { ClockValidPollResult.UNSUPPORTED }) {
+            var sawLocked = false
+            var sawNotLocked = false
+            val start = session.clock.nowMs()
+            // The time budget is the real bound; the iteration cap only guards a clock that never advances.
+            val maxIterations =
+                (ConfiguratorDefaults.CLOCK_VALID_POLL_BUDGET_MS / ConfiguratorDefaults.CLOCK_VALID_POLL_INTERVAL_MS).toInt() * 4
+            var iterations = 0
             val data = ByteArray(1)
-            val outcome = session.bracket(acInterface, onClaimFailed = { it }) {
+            while (session.clock.nowMs() - start < ConfiguratorDefaults.CLOCK_VALID_POLL_BUDGET_MS && iterations < maxIterations) {
                 val result = session.transfer(
                     Requests.IN_INTERFACE, Requests.UAC2_CUR, CS_CLOCK_VALID_CONTROL shl 8,
                     index(clockSourceId, acInterface), data, ConfiguratorDefaults.CLOCK_VALID_TIMEOUT_MS,
                 )
-                if (result >= 1) ControlOutcome.Answered(data[0].toInt() and 0x01, result) else ControlOutcome.TransferFailed(result)
+                if (result >= 1) {
+                    if ((data[0].toInt() and 0x01) == 1) sawLocked = true else sawNotLocked = true
+                }
+                if (sawLocked) break
+                session.sleeper.sleepMs(ConfiguratorDefaults.CLOCK_VALID_POLL_INTERVAL_MS)
+                iterations++
             }
-            if (outcome is ControlOutcome.ClaimFailed && iterations == 0) return ClockValidPollResult.UNSUPPORTED
-            if (outcome is ControlOutcome.Answered) {
-                if (outcome.value == 1) sawLocked = true else sawNotLocked = true
+            when {
+                sawLocked -> ClockValidPollResult.VALID
+                sawNotLocked -> ClockValidPollResult.NOT_VALID
+                else -> ClockValidPollResult.TIMED_OUT_UNKNOWN
             }
-            if (sawLocked) break
-            session.sleeper.sleepMs(ConfiguratorDefaults.CLOCK_VALID_POLL_INTERVAL_MS)
-            iterations++
-        }
-        return when {
-            sawLocked -> ClockValidPollResult.VALID
-            sawNotLocked -> ClockValidPollResult.NOT_VALID
-            else -> ClockValidPollResult.TIMED_OUT_UNKNOWN
         }
     }
 }
 
-/** Result of [ClockSelectorControl.apply]: how many selector requests were sent and what stopped them. */
-internal data class SelectorApplyResult(
-    val issued: Int,
-    /** The failure that stopped the sequence, or null when every request succeeded. */
-    val failure: ControlOutcome.Failure?,
-) {
-    /** True when nothing failed (also true when there was nothing to send). */
-    val ok: Boolean get() = failure == null
-}
+/**
+ * Result of [ClockSelectorControl.apply]: how many selector requests were sent, how many of them
+ * the device refused, and whether the whole sequence went through.
+ */
+internal data class SelectorApplyResult(val issued: Int, val failed: Int, val ok: Boolean)
 
 /**
  * Clock Selector Control (UAC2 §5.2.5.2.1; one-byte CUR parameter block, Table 5-2). The
- * selected input pin is 1-based. The Linux driver reads the active pin first and writes only a
- * writable selector (`sound/usb/clock.c` lines 326-420).
+ * selected input pin is 1-based.
  */
 internal object ClockSelectorControl {
     private const val CS_CLOCK_SELECTOR_CONTROL = 0x01
 
-    /** GET_CUR of the selected pin of [selectorId]. */
-    fun read(session: PortSession, selectorId: Int, acInterface: Int): ControlOutcome<Int> =
-        session.bracket(acInterface, onClaimFailed = { it }) {
-            val data = ByteArray(1)
-            val result = session.transfer(
-                Requests.IN_INTERFACE, Requests.UAC2_CUR, CS_CLOCK_SELECTOR_CONTROL shl 8,
-                ClockSourceControl.index(selectorId, acInterface), data, ConfiguratorDefaults.SELECTOR_TIMEOUT_MS,
-            )
-            session.log(UacLogger.INFO, "GET_CUR selector $selectorId result=$result")
-            if (result < 1) ControlOutcome.TransferFailed(result) else ControlOutcome.Answered(data[0].toInt() and 0xFF, result)
-        }
-
-    /** SET_CUR of one selector pin. */
-    fun write(session: PortSession, control: SelectorControl, acInterface: Int): ControlOutcome<Unit> =
-        session.bracket(acInterface, onClaimFailed = { it }) {
-            val result = session.transfer(
-                Requests.OUT_INTERFACE, Requests.SET_CUR, CS_CLOCK_SELECTOR_CONTROL shl 8,
-                ClockSourceControl.index(control.selectorEntityId, acInterface),
-                byteArrayOf(control.chosenSourceIndex.toByte()), ConfiguratorDefaults.SELECTOR_TIMEOUT_MS,
-            )
-            session.log(
-                UacLogger.INFO,
-                "SET_CUR selector ${control.selectorEntityId} pin ${control.chosenSourceIndex} result=$result",
-            )
-            if (result >= 0) ControlOutcome.Answered(Unit, result) else ControlOutcome.TransferFailed(result)
-        }
-
     /**
-     * Sends one SET_CUR per entry of [controls], in order. The first failure (including a failed
-     * claim) stops the sequence; later entries are not sent.
+     * Sends one SET_CUR per entry of [controls], in order, under one claim of the Audio Control
+     * interface. A request is counted as issued before its result is checked; the first failure
+     * stops the sequence and later entries are not sent. A failed claim sends nothing and counts
+     * nothing. An empty list sends nothing and is ok.
      */
     fun apply(session: PortSession, controls: List<SelectorControl>, acInterface: Int): SelectorApplyResult {
-        var issued = 0
-        for (control in controls) {
-            val outcome = write(session, control, acInterface)
-            if (outcome is ControlOutcome.Failure) {
-                if (outcome !is ControlOutcome.ClaimFailed) issued++
-                session.log(UacLogger.WARN, "clock selector request failed: $outcome")
-                return SelectorApplyResult(issued, outcome)
+        if (controls.isEmpty()) return SelectorApplyResult(0, 0, true)
+        return session.bracket(acInterface, onClaimFailed = { SelectorApplyResult(0, 0, false) }) {
+            var issued = 0
+            for (control in controls) {
+                val result = session.transfer(
+                    Requests.OUT_INTERFACE, Requests.SET_CUR, CS_CLOCK_SELECTOR_CONTROL shl 8,
+                    ClockSourceControl.index(control.selectorEntityId, acInterface),
+                    byteArrayOf(control.chosenSourceIndex.toByte()), ConfiguratorDefaults.SELECTOR_TIMEOUT_MS,
+                )
+                issued++
+                session.log(
+                    UacLogger.INFO,
+                    "SET_CUR selector ${control.selectorEntityId} pin ${control.chosenSourceIndex} result=$result",
+                )
+                if (result < 0) return@bracket SelectorApplyResult(issued, 1, false)
             }
-            issued++
+            SelectorApplyResult(issued, 0, true)
         }
-        return SelectorApplyResult(issued, null)
     }
 }

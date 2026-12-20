@@ -28,15 +28,35 @@ public data class VolumeRange(
      * Clamps [rawDb] into the range and snaps it to the step grid anchored at [usableMinDb].
      * The specifications name no anchor for the grid; anchoring at the usable minimum keeps the
      * silence word out of it.
+     *
+     * With a [ceilingDb] tighter than [maxDb] (a normalization ceiling) the value is clamped to
+     * the ceiling, kept at least [usableMinDb], and the snap rounds down to the last grid point at
+     * or below it instead of to the nearest.
      */
-    public fun clampAndSnap(rawDb: Float): Float {
-        val clamped = rawDb.coerceIn(usableMinDb, maxDb)
+    public fun clampAndSnap(rawDb: Float, ceilingDb: Float? = null): Float {
+        val upper = if (ceilingDb == null) maxDb else maxOf(usableMinDb, minOf(maxDb, ceilingDb))
+        val clamped = rawDb.coerceIn(usableMinDb, upper)
         if (resDb <= 0f) return clamped
-        val steps = round((clamped - usableMinDb) / resDb).toInt()
-        return (usableMinDb + steps * resDb).coerceIn(usableMinDb, maxDb)
+        var steps = round((clamped - usableMinDb) / resDb).toInt()
+        if (ceilingDb != null && usableMinDb + steps * resDb > upper + CEILING_SNAP_EPSILON_DB) steps -= 1
+        return (usableMinDb + steps * resDb).coerceIn(usableMinDb, upper)
     }
 
     public companion object {
+        /** The floor and top of the clamp used when no range is known. */
+        public const val FALLBACK_MIN_DB: Float = -60f
+        public const val FALLBACK_MAX_DB: Float = 0f
+
+        /** Float noise allowed before a grid point counts as above a ceiling (far below any step). */
+        private const val CEILING_SNAP_EPSILON_DB: Float = 1e-4f
+
+        /**
+         * [VolumeRange.clampAndSnap] with a possibly unknown [range]: with none, [rawDb] is clamped
+         * to [FALLBACK_MIN_DB]..[FALLBACK_MAX_DB] and not snapped.
+         */
+        public fun clampAndSnap(rawDb: Float, range: VolumeRange?, ceilingDb: Float? = null): Float =
+            range?.clampAndSnap(rawDb, ceilingDb) ?: rawDb.coerceIn(FALLBACK_MIN_DB, FALLBACK_MAX_DB)
+
         /** The silence word as a signed 16-bit value. */
         public const val SILENCE_SENTINEL: Int = -32768
 
@@ -51,16 +71,14 @@ public data class VolumeRange(
 
         /**
          * Builds a range from raw words, or returns null when the words describe no usable
-         * volume control. A resolution of 0 reads as 1 (1/256 dB), as the Linux driver does
-         * (`sound/usb/mixer.c` lines 1355-1358 and 1373-1374). Rejected: a negative resolution; a
-         * minimum above the maximum; a zero-width range; a range starting at the silence word
+         * volume control. Rejected: a resolution of 0 or below; a minimum above the maximum; a zero-width range; a range starting at the silence word
          * whose maximum is not above minimum plus resolution; any other range narrower than one
          * resolution step.
          */
         public fun fromRaw(rawMin: Int, rawMax: Int, rawRes: Int): VolumeRange? {
             val min = rawMin.toShort().toInt()
             val max = rawMax.toShort().toInt()
-            val res = if (rawRes == 0) 1 else rawRes.toShort().toInt()
+            val res = rawRes.toShort().toInt()
             if (res <= 0 || min >= max) return null
             val effectiveMin = if (min == SILENCE_SENTINEL) {
                 val clamped = min + res
