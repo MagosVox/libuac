@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -109,7 +110,7 @@ public class MainActivity : Activity() {
             setOnClickListener { requestPermissionForSelected() }
         }
         modeSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, Mode.values().map { it.label })
+            adapter = spinnerAdapter(Mode.values().map { it.label })
         }
         playButton = Button(this).apply {
             setOnClickListener { onStartClicked() }
@@ -153,7 +154,22 @@ public class MainActivity : Activity() {
 
         listOf(deviceSpinner, connectButton, modeSpinner, playButton, pauseButton, resumeButton, seekButton, endButton, sequenceButton,
             volumeLabel, volumeBar, status, counters, logView).forEach { root.addView(it) }
-        return ScrollView(this).apply { addView(root) }
+        return ScrollView(this).apply {
+            addView(root)
+            // Edge-to-edge is enforced at targetSdk 35: keep the content clear of the system bars and the display
+            // cutout; the window's top inset already covers the action bar.
+            setOnApplyWindowInsetsListener { _, insets ->
+                val bars: IntArray = if (Build.VERSION.SDK_INT >= 30) {
+                    val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                    intArrayOf(i.left, i.top, i.right, i.bottom)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intArrayOf(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+                }
+                root.setPadding(pad + bars[0], pad + bars[1], pad + bars[2], pad + bars[3])
+                insets
+            }
+        }
     }
 
     private fun selectedMode(): Mode = Mode.values()[modeSpinner.selectedItemPosition]
@@ -164,10 +180,16 @@ public class MainActivity : Activity() {
         devices = usb.deviceList.values.filter { d ->
             (0 until d.interfaceCount).any { d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_AUDIO }
         }
-        deviceSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+        deviceSpinner.adapter = spinnerAdapter(
             devices.ifEmpty { null }?.map { "${it.productName ?: it.deviceName} (${it.vendorId.toString(16)}:${it.productId.toString(16)})" }
                 ?: listOf("No USB audio device attached"))
     }
+
+    /** The selected item is drawn with the spinner item layout, the open list with the dropdown layout. */
+    private fun spinnerAdapter(items: List<String>): ArrayAdapter<String> =
+        ArrayAdapter(this, android.R.layout.simple_spinner_item, items).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
 
     private fun requestPermissionForSelected() {
         refreshDevices()
@@ -259,6 +281,10 @@ public class MainActivity : Activity() {
             endButton.isEnabled = open
             sequenceButton.isEnabled = p != null && !open
             modeSpinner.isEnabled = !open
+            when {
+                p?.started == true -> status.text = if (p.paused) "Paused" else "Playing"
+                p?.ended == true -> status.text = "Ended. Press Start."
+            }
         }
     }
 

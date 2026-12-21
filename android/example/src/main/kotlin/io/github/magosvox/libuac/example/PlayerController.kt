@@ -112,6 +112,10 @@ internal class PlayerController(
     @Volatile var paused = false
         private set
 
+    /** True after the stream was ended or aborted, until the next open. */
+    @Volatile var ended = false
+        private set
+
     private var feeder: Feeder? = null
     private var volume: VolumeBinding? = null
 
@@ -244,6 +248,7 @@ internal class PlayerController(
      */
     fun open(mode: Mode): Boolean {
         if (stream != null) return true
+        ended = false
         val found = prepare(mode) ?: return false
         if (volume == null) volume = bindVolume(found.function)
         if (!claimAudioInterfaces(found.plan)) return false
@@ -524,6 +529,7 @@ internal class PlayerController(
         stream = null
         feeder = null
         paused = false
+        ended = true
     }
 
     /**
@@ -540,6 +546,7 @@ internal class PlayerController(
         releaseClaims()
         started = false
         paused = false
+        ended = true
         stream = null
         feeder = null
         pendingSeek = null
