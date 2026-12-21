@@ -12,13 +12,13 @@
  * follows a refusal.
  *
  * Which refusals retry (ClassifySetInterfaceErrno). Mainline Linux (sound/usb/endpoint.c, endpoint_set_interface)
- * retries a refused select up to five times with steps of 5 to 80 ms; this walk makes its first four waits,
- * 5/10/20/40 ms, so it makes at most five attempts. The transient errnos (EPROTO, EINTR, EPIPE, EIO, EBUSY,
- * ENOSPC, ENOMEM) retry on this schedule,
+ * retries a refused select up to five times with steps of 5 to 80 ms; this walk makes at most the caller's number
+ * of attempts, waiting 5/10/20/40 ms and then 40 ms again before each retry. The transient errnos (EPROTO,
+ * EINTR, EPIPE, EIO, EBUSY, ENOSPC, ENOMEM) retry on this schedule,
  * ETIMEDOUT retries at most once per walk (each timed-out attempt costs the kernel's whole control timeout), and
  * every other errno stops at once. EINTR is an interruption, not a device fault, and waits 0 ms.
  *
- * Backoff before retry k (k = 0..3) is 5, 10, 20, 40 ms.
+ * Backoff before retry k (k = 0..3) is 5, 10, 20, 40 ms; a later retry waits 40 ms.
  *
  * The alternate-0 bounce that precedes the select spends the walk's one timeout allowance only if it timed
  * out; the caller then passes timeout_already_seen = true and the first ETIMEDOUT in the loop ends the call,

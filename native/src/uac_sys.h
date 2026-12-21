@@ -15,6 +15,8 @@
 #ifndef LIBUAC_UAC_SYS_H
 #define LIBUAC_UAC_SYS_H
 
+#include <stddef.h>
+
 #include "libuac/uac_stream.h"
 
 #ifdef __cplusplus
@@ -36,6 +38,12 @@ typedef struct uac_sys_ops {
     int (*thread_id)(void* user);          /* the calling thread's OS id; NULL: uac_stream_worker_tid reports -1 */
     int (*set_priority)(void* user, int tid, int nice);  /* nice value for thread tid; result ignored; NULL: none */
     void* user;
+    /* Failure-injection seams; NULL: the default. */
+    void* (*alloc)(void* user, size_t bytes);  /* zeroed memory that free(3) releases, or NULL when none is available;
+                                                  NULL: calloc. Every URB and buffer the stream allocates comes from
+                                                  here and is released with free(3), never through this table. */
+    int (*thread_start)(void* user);       /* called before the worker thread is created; a negative errno refuses it
+                                              (start returns UAC_ERR_THREAD); NULL: always allowed */
 } uac_sys_ops;
 
 /* Returns UAC_ERR_CONFIG when sys lacks ioctl, dup or close. */

@@ -14,8 +14,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The endpoint choice of one alt, as the reference scanner makes it (DescriptorScanner.kt lines
- * 1145-1184, 1305-1333): the data endpoint is the last OUT isochronous endpoint whose usage is not
+ * The endpoint choice of one alt: the data endpoint is the last OUT isochronous endpoint whose usage is not
  * feedback, the feedback endpoint is the last IN isochronous endpoint with usage 1 or 2, and
  * nothing else is looked at. A UAC1 data endpoint that names a bSynchAddress takes the IN
  * isochronous endpoint of exactly that address.

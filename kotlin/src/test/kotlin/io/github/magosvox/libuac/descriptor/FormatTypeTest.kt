@@ -39,7 +39,7 @@ class FormatTypeTest {
         return parseConfiguration(uac2Head + alt).function!!.altOf(1, 1)!!.format
     }
 
-    // reference: DescriptorScanner.kt:1042,1096,1368, every bFormatType is read with the Type I layout
+    // every bFormatType is read with the Type I layout
 
     @Test
     fun `UAC1 Type II bytes are read with the Type I layout and keep their type`() {
@@ -143,7 +143,7 @@ class FormatTypeTest {
     @Test
     fun `an AS_GENERAL shorter than 10 or 11 bytes is read as far as it goes, never rejected`() {
         fun general(length: Int) = Desc.asGeneral2(7, channels = 6).copyOf(length).also { it[0] = length.toByte() }
-        // reference: DescriptorScanner.kt:1005-1019, terminalLink at 4, bmFormats at 10, channels at 11
+        // terminalLink at 4, bmFormats at 10, channels at 11
         val nine = uac2Alt(general(9), Desc.format2(4, 24))
         assertEquals(2, nine.channels)
         assertTrue(nine.channelsAssumed)

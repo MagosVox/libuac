@@ -19,7 +19,7 @@ import org.junit.Test
  */
 class UsbGeometryTest {
 
-    // ---- packets per second (reference UsbIsoMath.kt:45-55, 110-119) ----
+    // ---- packets per second ----
 
     @Test
     fun `high speed packet rate is 8000 over 2 to the bInterval minus 1, for bInterval 1 to 16`() {
@@ -58,7 +58,7 @@ class UsbGeometryTest {
         }
     }
 
-    // ---- wMaxPacketSize decoding (reference DescriptorScanner.kt:1201-1205) ----
+    // ---- wMaxPacketSize decoding ----
 
     @Test
     fun `payload times bits 12 to 11 plus one at every speed`() {
@@ -84,7 +84,7 @@ class UsbGeometryTest {
         assertEquals(0, UsbGeometry.decodeMaxPacketBytes(0x0800))
     }
 
-    // ---- packet sizes (reference UsbIsoMath.kt:73-100) ----
+    // ---- packet sizes ----
 
     @Test
     fun `full speed 44100 Hz stereo 16-bit has a 45-frame larger packet and fits 180 bytes`() {

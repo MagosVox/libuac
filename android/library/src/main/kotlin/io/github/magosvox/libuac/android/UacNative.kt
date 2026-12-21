@@ -20,7 +20,7 @@ internal object UacNative {
     }
 
     /** Returns `{handle, status, errno, attempts, timeoutSeen}`; handle is 0 on failure. [cfg] is laid out as in [ConfigMapping.fields]. */
-    @JvmStatic external fun nativeOpen(usbfsFd: Int, cfg: IntArray, ringFrames: Long, sourceFrameBytes: Int): LongArray?
+    @JvmStatic external fun nativeOpen(usbfsFd: Int, cfg: IntArray, ringFrames: Long): LongArray?
 
     @JvmStatic external fun nativeRingBuffer(handle: Long): ByteBuffer?
 
@@ -28,15 +28,37 @@ internal object UacNative {
 
     @JvmStatic external fun nativeRingPublish(handle: Long, head: Long)
 
+    /** DoP domains: packs and publishes up to [frames] frames, advancing the native head. Returns the frames taken, or -1. */
+    @JvmStatic external fun nativeRingWriteDop(handle: Long, src: ByteArray, offset: Int, frames: Int, reverse: Boolean): Int
+
     @JvmStatic external fun nativeStart(handle: Long): Int
 
     @JvmStatic external fun nativePause(handle: Long): Int
 
     @JvmStatic external fun nativeResume(handle: Long): Int
 
+    @JvmStatic external fun nativeSetPauseState(handle: Long, paused: Int): Int
+
     @JvmStatic external fun nativeFlush(handle: Long): Int
 
     @JvmStatic external fun nativeSetDopMarker(handle: Long, even: Int): Int
+
+    @JvmStatic external fun nativeSetSilenceByte(handle: Long, silenceByte: Int): Int
+
+    /** A null or empty [pattern] clears the idle pattern. */
+    @JvmStatic external fun nativeSetSilencePattern(handle: Long, pattern: ByteArray?): Int
+
+    @JvmStatic external fun nativeRequestTail(handle: Long): Int
+
+    @JvmStatic external fun nativeTailComplete(handle: Long): Int
+
+    @JvmStatic external fun nativePipelineBytes(handle: Long): Long
+
+    @JvmStatic external fun nativeInflightSourceBytes(handle: Long): Long
+
+    @JvmStatic external fun nativeInflightUrbs(handle: Long): Int
+
+    @JvmStatic external fun nativeCompletedSourceBytes(handle: Long): Long
 
     @JvmStatic external fun nativeStop(handle: Long): Int
 

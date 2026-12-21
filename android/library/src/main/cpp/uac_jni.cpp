@@ -5,11 +5,13 @@
 /*
  * uac_jni.cpp -- the JNI join between the Kotlin class UacStream and the native transport.
  *
- * The audio source is a single-producer single-consumer ring in native memory. Kotlin writes frames into the
- * ring's direct ByteBuffer and publishes the write index; the worker thread's available and pull callbacks read
- * the ring and advance the read index. Both indices are std::atomic counts of frames since open. Nothing here
- * calls into the Java runtime from the worker thread: the callbacks are plain C++ over the ring, and the log
- * hook writes to the Android log.
+ * The audio source is a single-producer single-consumer ring in native memory. Its frames are wire frames in
+ * every domain. For PCM and native DSD, Kotlin writes frames into the ring's direct ByteBuffer and publishes the
+ * write index. For the DoP domains, Kotlin passes DSD bytes to nativeRingWriteDop, which packs only the frames the
+ * ring has room for into the ring and publishes them, so the write-side DoP marker never runs ahead of the ring.
+ * The worker thread's available and pull callbacks read the ring and advance the read index. Both indices are
+ * std::atomic counts of frames since open. Nothing here calls into the Java runtime from the worker thread: the
+ * callbacks are plain C++ over the ring, and the log hook writes to the Android log.
  */
 #include <android/log.h>
 #include <jni.h>
@@ -45,20 +47,32 @@ enum CfgField {
     kFrameBytes,
     kDomain,
     kMaxInflightMs,
+    kPostSelectDelayMs,
+    kSetInterfaceAttempts,
+    kForceAlt0Bounce,
+    kCaptureInterfaceNumber,
+    kCaptureAltSetting,
+    kCaptureEndpointAddress,
+    kCaptureMaxPacketSize,
+    kCaptureBytesPerFrame,
+    kAnsweringPermitted,
     kCfgFieldCount
 };
 
-// The counters are copied as one run of 64-bit values from last_packet_bytes to last_submit_errno. The
+static_assert(std::atomic<int64_t>::is_always_lock_free, "the ring indices are read by the worker without a lock");
+static_assert(kCfgFieldCount == 25, "the Kotlin side (ConfigMapping) carries 25 fields");
+
+// The counters are copied as one run of 64-bit values from last_packet_bytes to answering_cause. The
 // assertions fail the build if the header gains a field, a gap or a different type, so the Kotlin
 // side (UacCounters) is changed with it.
-constexpr size_t kCounterCount = 32;
+constexpr size_t kCounterCount = 33;
 constexpr size_t kCounterBase = offsetof(uac_stream_counters, last_packet_bytes);
 static_assert(offsetof(uac_stream_counters, last_packet_bytes) >= sizeof(uint32_t), "counters layout");
-static_assert(offsetof(uac_stream_counters, last_submit_errno) + sizeof(int64_t) == sizeof(uac_stream_counters),
-              "last_submit_errno must be the last counter");
-static_assert((offsetof(uac_stream_counters, last_submit_errno) - offsetof(uac_stream_counters, last_packet_bytes)) /
+static_assert(offsetof(uac_stream_counters, answering_cause) + sizeof(int64_t) == sizeof(uac_stream_counters),
+              "answering_cause must be the last counter");
+static_assert((offsetof(uac_stream_counters, answering_cause) - offsetof(uac_stream_counters, last_packet_bytes)) /
                       sizeof(int64_t) + 1 == kCounterCount,
-              "the counters are not the 32 contiguous int64 values UacCounters expects");
+              "the counters are not the 33 contiguous int64 values UacCounters expects");
 // Each counter sits where UacCounters reads it, in this order.
 static_assert(offsetof(uac_stream_counters, last_packet_bytes) == kCounterBase + 0 * sizeof(int64_t), "counter 0: last_packet_bytes");
 static_assert(offsetof(uac_stream_counters, bytes_written) == kCounterBase + 1 * sizeof(int64_t), "counter 1: bytes_written");
@@ -92,6 +106,7 @@ static_assert(offsetof(uac_stream_counters, packet_clamps) == kCounterBase + 28 
 static_assert(offsetof(uac_stream_counters, submit_failures) == kCounterBase + 29 * sizeof(int64_t), "counter 29: submit_failures");
 static_assert(offsetof(uac_stream_counters, device_lost) == kCounterBase + 30 * sizeof(int64_t), "counter 30: device_lost");
 static_assert(offsetof(uac_stream_counters, last_submit_errno) == kCounterBase + 31 * sizeof(int64_t), "counter 31: last_submit_errno");
+static_assert(offsetof(uac_stream_counters, answering_cause) == kCounterBase + 32 * sizeof(int64_t), "counter 32: answering_cause");
 
 struct Ring {
     uint8_t* data = nullptr;
@@ -105,6 +120,9 @@ struct Handle {
     Ring ring;
     uac_stream* stream = nullptr;
 };
+
+// The stream's wire frames hold 3 bytes per channel in the DoP domains.
+constexpr int kDopBytesPerChannelFrame = 3;
 
 // Worker thread: whole frames ready now.
 int RingAvailable(void* user) {
@@ -150,18 +168,24 @@ extern "C" {
 // Returns {handle, status, errno, attempts, timeoutSeen}. handle is 0 on failure; the last three are 0 unless the
 // alternate select was refused. The ring memory belongs to the handle.
 JNIEXPORT jlongArray JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(
-        JNIEnv* env, jclass, jint usbfs_fd, jintArray cfg, jlong ring_frames, jint source_frame_bytes) {
+        JNIEnv* env, jclass, jint usbfs_fd, jintArray cfg, jlong ring_frames) {
     jlong out[5] = {0, UAC_ERR_CONFIG, 0, 0, 0};
     jlongArray result = env->NewLongArray(5);
     if (result == nullptr) return nullptr;
 
     jint f[kCfgFieldCount];
-    if (cfg == nullptr || env->GetArrayLength(cfg) != kCfgFieldCount || ring_frames < 1 ||
-        source_frame_bytes < 1 || ring_frames > (INT64_C(1) << 31) / source_frame_bytes) {
+    if (cfg == nullptr || env->GetArrayLength(cfg) != kCfgFieldCount || ring_frames < 1) {
         env->SetLongArrayRegion(result, 0, 5, out);
         return result;
     }
     env->GetIntArrayRegion(cfg, 0, kCfgFieldCount, f);
+    // The ring holds wire frames in every domain, so a source frame is a wire frame. A ring of 2^31 bytes or more
+    // is refused.
+    const int source_frame_bytes = f[kFrameBytes];
+    if (source_frame_bytes < 1 || ring_frames >= (INT64_C(1) << 31) / source_frame_bytes) {
+        env->SetLongArrayRegion(result, 0, 5, out);
+        return result;
+    }
 
     Handle* h = new (std::nothrow) Handle();
     if (h == nullptr) {
@@ -198,6 +222,15 @@ JNIEXPORT jlongArray JNICALL Java_io_github_magosvox_libuac_android_UacNative_na
     c.frame_bytes = f[kFrameBytes];
     c.domain = f[kDomain];
     c.max_inflight_ms = f[kMaxInflightMs];
+    c.post_select_delay_ms = f[kPostSelectDelayMs];
+    c.set_interface_attempts = f[kSetInterfaceAttempts];
+    c.force_alt0_bounce = f[kForceAlt0Bounce];
+    c.capture_interface_number = f[kCaptureInterfaceNumber];
+    c.capture_alt_setting = f[kCaptureAltSetting];
+    c.capture_endpoint_address = f[kCaptureEndpointAddress];
+    c.capture_max_packet_size = f[kCaptureMaxPacketSize];
+    c.capture_bytes_per_frame = f[kCaptureBytesPerFrame];
+    c.answering_permitted = f[kAnsweringPermitted];
     c.available = RingAvailable;
     c.pull = RingPull;
     c.source_user = &h->ring;
@@ -227,7 +260,8 @@ JNIEXPORT jlongArray JNICALL Java_io_github_magosvox_libuac_android_UacNative_na
     return result;
 }
 
-// The ring's storage as a direct ByteBuffer. It is valid until nativeFree.
+// The ring's storage as a direct ByteBuffer. It is valid until nativeFree. For the DoP domains the producer
+// writes through nativeRingWriteDop instead.
 JNIEXPORT jobject JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeRingBuffer(JNIEnv* env, jclass, jlong h) {
     Handle* handle = AsHandle(h);
     return env->NewDirectByteBuffer(handle->ring.data, handle->ring.capacity_frames * handle->ring.frame_bytes);
@@ -242,6 +276,48 @@ JNIEXPORT void JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeRi
     AsHandle(h)->ring.head.store(head, std::memory_order_release);
 }
 
+// DoP domains only. Packs up to `frames` DSD frames from src (starting at byte `offset`; 2 DSD bytes per channel per
+// frame, every channel's earlier byte first, then every channel's later byte) into the ring, only as many as the
+// ring has room for, and publishes them. The write-side marker advances by exactly the frames published. Returns the
+// frames taken, or -1 for a bad argument or a stream that is not in a DoP domain. The ring's own write index is
+// the producer's frame count: the caller adds the result to its count, and RingFlush resets both.
+JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeRingWriteDop(
+        JNIEnv* env, jclass, jlong h, jbyteArray src, jint offset, jint frames, jboolean reverse_bits) {
+    Handle* handle = AsHandle(h);
+    Ring& ring = handle->ring;
+    if (src == nullptr || offset < 0 || frames < 0 || ring.frame_bytes % kDopBytesPerChannelFrame != 0) return -1;
+    const int64_t in_stride = 2 * (ring.frame_bytes / kDopBytesPerChannelFrame);
+    if (static_cast<int64_t>(offset) + static_cast<int64_t>(frames) * in_stride > env->GetArrayLength(src)) return -1;
+
+    const int64_t head = ring.head.load(std::memory_order_relaxed);
+    const int64_t queued = head - ring.tail.load(std::memory_order_acquire);
+    const int64_t room = queued >= ring.capacity_frames ? 0 : ring.capacity_frames - queued;
+    const int64_t taken = frames < room ? frames : room;
+    if (taken == 0) return 0;
+
+    jbyte* raw = env->GetByteArrayElements(src, nullptr);
+    if (raw == nullptr) return -1;
+    const uint8_t* in = reinterpret_cast<const uint8_t*>(raw) + offset;
+    const int64_t pos = head % ring.capacity_frames;
+    const int64_t first = (ring.capacity_frames - pos) < taken ? (ring.capacity_frames - pos) : taken;
+    const size_t fb = static_cast<size_t>(ring.frame_bytes);
+    int64_t packed = -1;
+    if (uac_stream_pack_dop(handle->stream, in, static_cast<int>(first), reverse_bits != 0,
+                            ring.data + static_cast<size_t>(pos) * fb) >= 0) {
+        packed = first;
+        if (taken > first) {
+            packed = uac_stream_pack_dop(handle->stream, in + first * in_stride, static_cast<int>(taken - first),
+                                         reverse_bits != 0, ring.data) >= 0
+                         ? taken
+                         : -1;
+        }
+    }
+    env->ReleaseByteArrayElements(src, raw, JNI_ABORT);
+    if (packed < 0) return -1;
+    ring.head.store(head + taken, std::memory_order_release);
+    return static_cast<jint>(taken);
+}
+
 JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeStart(JNIEnv*, jclass, jlong h) {
     return uac_stream_start(AsHandle(h)->stream);
 }
@@ -254,7 +330,13 @@ JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeRe
     return uac_stream_resume(AsHandle(h)->stream);
 }
 
-// Empties the ring under the stream lock and waits for the queued URBs. The caller resets its producer count.
+// Sets how idle fill is counted (pause silence or underrun); lock-free. Call it before nativePause.
+JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeSetPauseState(JNIEnv*, jclass, jlong h, jint paused) {
+    return uac_stream_set_pause_state(AsHandle(h)->stream, paused);
+}
+
+// Empties the ring under the stream lock, waits for the queued URBs and realigns the DoP idle pattern with the
+// write-side marker. The caller resets its producer count.
 JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeFlush(JNIEnv*, jclass, jlong h) {
     Handle* handle = AsHandle(h);
     return uac_stream_flush(handle->stream, RingFlush, &handle->ring);
@@ -262,6 +344,46 @@ JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeFl
 
 JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeSetDopMarker(JNIEnv*, jclass, jlong h, jint even) {
     return uac_stream_set_dop_marker(AsHandle(h)->stream, even);
+}
+
+JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeSetSilenceByte(JNIEnv*, jclass, jlong h, jint silence_byte) {
+    return uac_stream_set_silence_byte(AsHandle(h)->stream, silence_byte);
+}
+
+// A null or empty array clears the idle pattern.
+JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeSetSilencePattern(JNIEnv* env, jclass, jlong h, jbyteArray pattern) {
+    const jsize length = pattern == nullptr ? 0 : env->GetArrayLength(pattern);
+    if (length == 0) return uac_stream_set_silence_pattern(AsHandle(h)->stream, nullptr, 0);
+    jbyte* bytes = env->GetByteArrayElements(pattern, nullptr);
+    if (bytes == nullptr) return UAC_ERR_ALLOC;
+    const jint status = uac_stream_set_silence_pattern(AsHandle(h)->stream, reinterpret_cast<const uint8_t*>(bytes), length);
+    env->ReleaseByteArrayElements(pattern, bytes, JNI_ABORT);
+    return status;
+}
+
+JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeRequestTail(JNIEnv*, jclass, jlong h) {
+    return uac_stream_request_tail(AsHandle(h)->stream);
+}
+
+JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeTailComplete(JNIEnv*, jclass, jlong h) {
+    return uac_stream_tail_complete(AsHandle(h)->stream);
+}
+
+// The four lock-free readouts of what is queued in the kernel. The caller adds the frames its ring still holds.
+JNIEXPORT jlong JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativePipelineBytes(JNIEnv*, jclass, jlong h) {
+    return uac_stream_pipeline_bytes(AsHandle(h)->stream);
+}
+
+JNIEXPORT jlong JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeInflightSourceBytes(JNIEnv*, jclass, jlong h) {
+    return uac_stream_inflight_source_bytes(AsHandle(h)->stream);
+}
+
+JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeInflightUrbs(JNIEnv*, jclass, jlong h) {
+    return uac_stream_inflight_urbs(AsHandle(h)->stream);
+}
+
+JNIEXPORT jlong JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeCompletedSourceBytes(JNIEnv*, jclass, jlong h) {
+    return uac_stream_completed_source_bytes(AsHandle(h)->stream);
 }
 
 JNIEXPORT jint JNICALL Java_io_github_magosvox_libuac_android_UacNative_nativeStop(JNIEnv*, jclass, jlong h) {

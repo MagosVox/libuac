@@ -17,7 +17,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The reference ranker's and admission filter's own cases (RegimeRankerTest.kt, RegimeAdmissionFilterTest.kt),
+ * The ranker's and admission filter's cases,
  * and native DSD and DoP selection, run through bytes, [planPlayback] and the plan. Cases that need
  * a feature the library does not have are not here: the quirk blacklist, an empty profile list,
  * the stable-rate preference, the buffer-headroom stage and the payload-format tokens.
@@ -59,7 +59,7 @@ class ReferenceRegimeTest {
         alt(1, 4, 4, 32, rawData = true, address = 0x02, feedbackAddress = 0x82),
     )
 
-    // ---- admission (RegimeAdmissionFilterTest) ----
+    // ---- admission ----
 
     @Test
     fun `a PCM request admits the three PCM alts and excludes the DSD alt`() {

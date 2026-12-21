@@ -19,6 +19,9 @@ constexpr int kFeedbackTrustLossThreshold = 16;    // consecutive pre-trust anom
 constexpr double kFeedbackBandFraction = 0.02;     // accepted band around nominal: +-2%
 constexpr int kFeedbackMaxShift = 5;               // octave candidates 2^-5 .. 2^+5
 constexpr int kNoShiftFound = -1000000;            // DiscoverFeedbackShift: outside [-5, 5]
+// Largest fractional clock error a capture window can lawfully show: +-500 ppm for the host plus +-500 ppm for the
+// device crystal.
+constexpr double kCaptureWindowClockErrorFraction = 0.001;
 
 enum class FeedbackDiscovery : int { kInactive = 0, kUndiscovered = 1, kLocked = 2 };
 
@@ -37,6 +40,38 @@ double DecodeFeedbackSample(const uint8_t* buf, int len);
  */
 int DiscoverFeedbackShift(double rate_hz, double nominal_hz);
 
+/** One packet of a completed capture URB: its status and the length that arrived. */
+struct CapturePacket {
+    int status;
+    int actual;
+};
+
+enum class CaptureWindowVerdict : int {
+    kDeliveryFault,  // fewer than half the packets were good: counted as an anomaly, nothing else moves
+    kEmptyReap,      // before sampling starts, a window with a bad or empty packet: counted as an empty reap
+    kBandFault,      // the frame count is outside what the clocks allow: counted as an anomaly, nothing else moves
+    kSample          // rate_hz is one rate sample
+};
+
+struct CaptureWindowResult {
+    CaptureWindowVerdict verdict;
+    double rate_hz;  // frames per second over the good packets; set only for kSample
+};
+
+/**
+ * Judges one completed capture URB of `count` packets. A packet is good when its status is 0 and its length is a
+ * whole number of capture frames; only good packets enter either sum, so an errored packet never counts as zero
+ * frames. Fewer than half good is a delivery fault. Until sampling has started (`started` false) the window must
+ * have every packet good and non-empty, else it is an empty reap, so a device that starts mid-window does not seed
+ * the smoothing low. Then the window's frame count must lie within 1 + kCaptureWindowClockErrorFraction * expected
+ * frames of sample_rate_hz * good_packets / packet_rate_hz (the start window included), else it is a band fault.
+ * Otherwise rate_hz = good frames / good packets * packet_rate_hz. The caller applies the counters, marks sampling
+ * started on the first kSample and feeds rate_hz to FeedbackTracker::ApplyRate. The payload is never read.
+ * bytes_per_frame and packet_rate_hz must be above 0.
+ */
+CaptureWindowResult EvaluateCaptureWindow(const CapturePacket* packets, int count, int bytes_per_frame,
+                                          int sample_rate_hz, int packet_rate_hz, bool started);
+
 /** What one sample changed that the caller must act on. */
 struct FeedbackOutcome {
     bool trust_established = false;  // the caller re-seeds the packet sizer's accumulator
@@ -45,7 +80,7 @@ struct FeedbackOutcome {
 
 /**
  * Feedback state for one stream: counters, the discovered octave shift, the smoothed device rate and the
- * trust latch. Trust, once granted, holds until the next Reset.
+ * trust latch. Trust, once granted, holds until the next Reset or ResetTrust.
  */
 struct FeedbackTracker {
     // Counters.
@@ -68,6 +103,27 @@ struct FeedbackTracker {
 
     /** Clears everything: a fresh start for a new open. */
     void Reset();
+
+    /**
+     * Clears trust, the anomaly streak, convergence and its shift, the smoothed rate and rate_q16, discovery (back
+     * to inactive, shift 0) and width_arrived, and keeps the counters anomalies and empty_reaps. This is the one
+     * way trust is lost within an open, when the capture source is disarmed.
+     */
+    void ResetTrust();
+
+    /**
+     * Takes one decoded rate in Hz (a capture window's, or an explicit sample after the shift) through the band,
+     * smoothing, convergence and trust steps, as Sample does for its own. A rate outside +-2% of nominal_hz is an
+     * anomaly. The first in-band rate seeds the smoothing only when smoothed_hz is below 1 Hz.
+     */
+    FeedbackOutcome ApplyRate(double rate_hz, double nominal_hz) { return Apply(rate_hz, nominal_hz); }
+
+    /**
+     * Applies the verdict of EvaluateCaptureWindow: a delivery fault or band fault counts an anomaly, an empty reap
+     * counts an empty reap, and a sample sets *started (the first one starts sampling) and goes through ApplyRate.
+     * Returns what ApplyRate returned; the other verdicts return an empty outcome.
+     */
+    FeedbackOutcome ApplyWindow(const CaptureWindowResult& window, double nominal_hz, bool* started);
 
     /**
      * Marks discovery as searching. Called only when feedback URBs will be read and the caller permits the octave

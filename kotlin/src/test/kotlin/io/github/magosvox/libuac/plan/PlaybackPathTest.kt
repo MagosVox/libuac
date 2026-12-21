@@ -103,7 +103,7 @@ class PlaybackPathTest {
         assertEquals(listOf("open(alt 1)", "start"), port.events.drop(open))
     }
 
-    // ---- bus speed is inferred (reference DescriptorScanner.kt:1757-1782; fixtures of its own tests) ----
+    // ---- bus speed is inferred ----
 
     @Test
     fun `bcdUSB below 2_00 is full speed and 3_00 or more is high speed, whatever the endpoint says`() {
@@ -180,7 +180,7 @@ class PlaybackPathTest {
 
     @Test
     fun `the feedback packet is the decoded descriptor size if above zero, else 3 at full and 4 at high speed, then at most 4`() {
-        // reference: UsbIsoMath.kt:264-285 and the transport's feedback request
+        // the transport's feedback request
         val cases = listOf(
             Triple(3, full, 3), Triple(3, usb3, 3), Triple(4, usb3, 4), Triple(4, full, 4),
             Triple(8, usb3, 4), Triple(0, full, 3), Triple(0, usb3, 4),
@@ -387,7 +387,7 @@ class PlaybackPathTest {
         assertEquals(1 to 1, tie.interfaceNumber to tie.altSetting)
     }
 
-    // ---- the packer table (reference RegimeAdmissionFilter.kt:213-220) ----
+    // ---- the packer table ----
 
     @Test
     fun `the packer table is 2 with 16 bits or fewer, 3 with 24, 4 with 24 and 4 with 32`() {
@@ -491,7 +491,7 @@ class PlaybackPathTest {
         }
     }
 
-    // ---- UAC2 rate admission reaches the plan (reference RegimeAdmissionFilter.kt:120-123) ----
+    // ---- UAC2 rate admission reaches the plan ----
 
     @Test
     fun `a UAC2 rate is admitted only inside the range the device reported`() {

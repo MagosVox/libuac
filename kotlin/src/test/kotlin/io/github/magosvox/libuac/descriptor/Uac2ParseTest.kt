@@ -222,7 +222,7 @@ class Uac2ParseTest {
         }
     }
 
-    // ---- entity lengths as the reference scanner registers them (DescriptorScanner.kt:907-985) ----
+    // ---- entity lengths as the reference scanner registers them ----
 
     private fun cut(bytes: ByteArray, length: Int) = bytes.copyOf(length).also { it[0] = length.toByte() }
 
@@ -267,7 +267,7 @@ class Uac2ParseTest {
         assertNull(entitiesOf(cut(full, 7)).entity(3))
     }
 
-    // ---- one function per device: the first AudioControl interface wins (DescriptorScanner.kt:701-713,736) ----
+    // ---- one function per device: the first AudioControl interface wins ----
 
     @Test
     fun `the first AudioControl interface owns every stream and later control descriptors are ignored`() {

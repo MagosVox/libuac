@@ -43,7 +43,59 @@ int DiscoverFeedbackShift(double rate_hz, double nominal_hz) {
     return best;
 }
 
+CaptureWindowResult EvaluateCaptureWindow(const CapturePacket* packets, int count, int bytes_per_frame,
+                                          int sample_rate_hz, int packet_rate_hz, bool started) {
+    int good_packets = 0;
+    long long good_frames = 0;
+    bool every_packet_full = true;
+    for (int p = 0; p < count; ++p) {
+        const bool whole = packets[p].status == 0 && packets[p].actual % bytes_per_frame == 0;
+        if (whole) {
+            ++good_packets;
+            good_frames += packets[p].actual / bytes_per_frame;
+        }
+        if (!whole || packets[p].actual == 0) every_packet_full = false;
+    }
+    if (good_packets * 2 < count) return {CaptureWindowVerdict::kDeliveryFault, 0.0};
+    if (!started && !every_packet_full) return {CaptureWindowVerdict::kEmptyReap, 0.0};
+    const double expected = static_cast<double>(sample_rate_hz) * good_packets / static_cast<double>(packet_rate_hz);
+    if (std::fabs(static_cast<double>(good_frames) - expected) > 1.0 + kCaptureWindowClockErrorFraction * expected) {
+        return {CaptureWindowVerdict::kBandFault, 0.0};
+    }
+    return {CaptureWindowVerdict::kSample,
+            static_cast<double>(good_frames) / good_packets * static_cast<double>(packet_rate_hz)};
+}
+
 void FeedbackTracker::Reset() { *this = FeedbackTracker(); }
+
+FeedbackOutcome FeedbackTracker::ApplyWindow(const CaptureWindowResult& window, double nominal_hz, bool* started) {
+    switch (window.verdict) {
+        case CaptureWindowVerdict::kDeliveryFault:
+        case CaptureWindowVerdict::kBandFault:
+            ++anomalies;
+            return FeedbackOutcome();
+        case CaptureWindowVerdict::kEmptyReap:
+            ++empty_reaps;
+            return FeedbackOutcome();
+        case CaptureWindowVerdict::kSample:
+            break;
+    }
+    *started = true;
+    return Apply(window.rate_hz, nominal_hz);
+}
+
+void FeedbackTracker::ResetTrust() {
+    trusted = false;
+    anomaly_streak = 0;
+    convergence_count = 0;
+    convergence_shift = 0;
+    smoothed_hz = 0.0;
+    rate_q16 = 0;
+    discovery = FeedbackDiscovery::kInactive;
+    shift = 0;
+    shift_factor = 1.0;
+    width_arrived = 0;
+}
 
 FeedbackOutcome FeedbackTracker::Apply(double interpreted, double nominal) {
     FeedbackOutcome out;

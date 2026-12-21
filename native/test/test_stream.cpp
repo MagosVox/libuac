@@ -13,9 +13,11 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -36,6 +38,15 @@ using Cnt = uac_stream_counters;
 
 constexpr int kCallerFd = 7;  // the descriptor the caller keeps; the stream must never close it
 
+// The open settings a caller applies by default. A zeroed configuration means no alternate-0 bounce, no wait after
+// the select and one attempt; every factory below starts from these, and from no capture description.
+void Defaults(uac_stream_config& c) {
+    c.post_select_delay_ms = 150;
+    c.set_interface_attempts = 5;
+    c.force_alt0_bounce = 1;
+    c.capture_interface_number = -1;
+}
+
 // Full speed, 44.1 kHz, S16 stereo, adaptive endpoint: nominal pacing, 4-byte frames.
 uac_stream_config FsPcm44() {
     uac_stream_config c{};
@@ -52,6 +63,7 @@ uac_stream_config FsPcm44() {
     c.frame_bytes = 4;
     c.domain = UAC_DOMAIN_PCM;
     c.max_inflight_ms = 1;
+    Defaults(c);
     return c;
 }
 
@@ -75,11 +87,12 @@ uac_stream_config HsAsync48() {
     c.frame_bytes = 8;
     c.domain = UAC_DOMAIN_PCM;
     c.max_inflight_ms = 1;
+    Defaults(c);
     return c;
 }
 
-// DoP: `ch` channels of 24-bit subslots at `rate` frames per second. The source supplies 2 DSD bytes per channel
-// per frame (earlier bytes of every channel first, then the later bytes).
+// DoP: `ch` channels of 24-bit subslots at `rate` frames per second. The source supplies packed 3-byte frames
+// (Rig::FeedDop packs raw DSD frames through the stream and feeds them).
 uac_stream_config DopCfg(int domain, int ch, int rate, bool high_speed) {
     uac_stream_config c{};
     c.struct_size = sizeof(c);
@@ -95,6 +108,7 @@ uac_stream_config DopCfg(int domain, int ch, int rate, bool high_speed) {
     c.frame_bytes = 3 * ch;
     c.domain = domain;
     c.max_inflight_ms = 1;
+    Defaults(c);
     return c;
 }
 
@@ -114,6 +128,7 @@ struct Rig {
     uac_stream_config cfg{};
     uac_sys_ops ops{};
     uac_stream* s = nullptr;
+    size_t raw_fed = 0;  // raw DSD bytes handed to FeedDop so far; byte i of that run is FifoSource::PatternByte(i)
 
     Rig(const uac_stream_config& c, int source_frame_bytes) : src(source_frame_bytes), cfg(c) {
         cfg.available = &FifoSource::Available;
@@ -125,6 +140,18 @@ struct Rig {
         if (s != nullptr) uac_stream_free(s);
     }
     uac_status Open() { return uac_stream_open_sys(&cfg, kCallerFd, &ops, &s); }
+    // What a producer does in a DoP domain: packs `frames` raw DSD frames (2 bytes per channel each) through the
+    // stream and publishes the packed frames to the source. The stream must be open.
+    void FeedDop(int frames, bool reverse) {
+        const size_t ch = static_cast<size_t>(cfg.channels);
+        std::vector<uint8_t> raw(static_cast<size_t>(frames) * 2 * ch);
+        for (size_t i = 0; i < raw.size(); i++) raw[i] = FifoSource::PatternByte(raw_fed + i);
+        std::vector<uint8_t> packed(static_cast<size_t>(frames) * 3 * ch);
+        const int n = uac_stream_pack_dop(s, raw.data(), frames, reverse ? 1 : 0, packed.data());
+        CHECK_EQ(n, static_cast<int>(packed.size()));
+        src.FeedBytes(packed);
+        raw_fed += raw.size();
+    }
     Cnt Counters() const {
         Cnt c{};
         c.struct_size = sizeof(c);
@@ -161,6 +188,19 @@ struct Rig {
     }
 };
 
+// Lets a later stream on the same kernel and descriptor reap what a wedged close retained: the kernel returns the
+// URBs, the later stream's close reaps them, and each retained slot is freed. A wedge never outlives its test.
+void ReclaimRetained(Rig& r) {
+    r.k.ReleaseWedge();
+    Rig later(FsPcm44(), 4);
+    later.ops = r.ops;  // the same kernel
+    CHECK_EQ(later.Open(), UAC_OK);
+    uac_stream_close(later.s);
+    CHECK_EQ(r.k.PendingOut(), 0);
+    CHECK_EQ(r.k.PendingFeedback(), 0);
+    CHECK_EQ(r.k.UnreapedCompleted(), 0);
+}
+
 std::vector<int> AllLengths(const ScriptedKernel& k) {
     std::vector<int> out;
     for (const auto& u : k.OutUrbs()) out.insert(out.end(), u.packet_lengths.begin(), u.packet_lengths.end());
@@ -192,6 +232,17 @@ int Count(const std::vector<Event>& ev, char kind) {
     int n = 0;
     for (const Event& e : ev) n += (e.kind == kind) ? 1 : 0;
     return n;
+}
+
+// While the pause state is set the drain pause's idle fill counts as pause silence; without it, as underrun.
+uac_status PauseAll(Rig& r) {
+    uac_stream_set_pause_state(r.s, 1);
+    return uac_stream_pause(r.s);
+}
+uac_status ResumeAll(Rig& r) {
+    const uac_status st = uac_stream_resume(r.s);
+    uac_stream_set_pause_state(r.s, 0);
+    return st;
 }
 
 // The first alternate-0 bounce succeeds: scripts for the select start after it.
@@ -303,23 +354,27 @@ bool PumpUntilIdle(Rig& r, int idle_urbs, int* next) {
 // Open
 // ---------------------------------------------------------------------------------------------------------
 
-TEST(Open_AlternateZeroSettleSelectDwell_InThatOrder_NoTrafficAndTheCallerKeepsItsDescriptor) {
+TEST(Open_AlternateZeroSettleSelectDwell_InThatOrder_NoOutTrafficAndTheCallerKeepsItsDescriptor) {
     for (int async = 0; async < 2; async++) {
         Rig r(async ? HsAsync48() : FsPcm44(), async ? 8 : 4);
         CHECK_EQ(r.Open(), UAC_OK);
         CHECK(r.s != nullptr);
         const auto ev = r.k.Events();
-        // dup, alt 0, 50 ms settle, alt N, 150 ms dwell: always, for every configuration.
-        CHECK_EQ(ev.size(), static_cast<size_t>(5));
-        if (ev.size() == 5) {
+        // dup, alt 0, 50 ms settle, alt N, 150 ms dwell: always, for every configuration. Then, with a feedback
+        // endpoint, its four URBs: submitted at open, after the dwell.
+        CHECK_EQ(ev.size(), static_cast<size_t>(async ? 9 : 5));
+        if (ev.size() >= 5) {
             CHECK(ev[0].kind == 'D' && ev[0].a != kCallerFd);
             CHECK(ev[1].kind == 'S' && ev[1].a == 1 && ev[1].b == 0 && ev[1].c == 0);
             CHECK(ev[2].kind == 'Z' && ev[2].a == 50000);
             CHECK(ev[3].kind == 'S' && ev[3].a == 1 && ev[3].b == (async ? 1 : 2) && ev[3].c == 0);
             CHECK(ev[4].kind == 'Z' && ev[4].a == 150000);
         }
+        if (async && ev.size() == 9) {
+            for (size_t i = 5; i < 9; i++) CHECK(ev[i].kind == 'U' && ev[i].a == 0x81 && ev[i].b == 1);
+        }
         CHECK_EQ(r.k.OutSubmitAttemptCount(), 0);
-        CHECK_EQ(r.k.FeedbackSubmitCount(), 0);
+        CHECK_EQ(r.k.FeedbackSubmitCount(), async ? 4 : 0);
         CHECK(r.k.Closes().empty());
     }
 }
@@ -627,7 +682,7 @@ TEST(Config_ASyncValueIsReadThroughItsLowTwoBits) {
 // Start, an empty source and the feedback URBs
 // ---------------------------------------------------------------------------------------------------------
 
-TEST(Start_FeedbackUrbsAreRequestedAtTheDescriptorSizeClampedToFour_ElseTheHint_FourOfThem) {
+TEST(Open_FeedbackUrbsAreRequestedAtTheDescriptorSizeClampedToFour_ElseTheHint_FourOfThem) {
     // The reference reap vectors' geometries: descriptor 4, descriptor 3 (full speed), none (high speed hint 4),
     // oversize 8 (cut to 4); and the hint-3 case.
     struct Cfg {
@@ -645,7 +700,7 @@ TEST(Start_FeedbackUrbsAreRequestedAtTheDescriptorSizeClampedToFour_ElseTheHint_
         cf.feedback_size_hint = c.hint;
         Rig r(cf, 8);
         CHECK_EQ(r.Open(), UAC_OK);
-        CHECK_EQ(r.k.FeedbackSubmitCount(), 0);  // open generates no traffic
+        CHECK_EQ(r.k.FeedbackSubmitCount(), 4);  // open submits the feedback URBs
         CHECK_EQ(uac_stream_start(r.s), UAC_OK);
         CHECK(r.k.WaitFeedbackSubmits(4));
         const auto fb = r.k.FeedbackUrbs();
@@ -662,12 +717,13 @@ TEST(Start_FeedbackUrbsAreRequestedAtTheDescriptorSizeClampedToFour_ElseTheHint_
         CHECK_EQ(r.Counters().feedback_submitted, static_cast<int64_t>(4));
     }
 }
-TEST(Start_NoFeedbackUrbsUnlessAsyncWithAFeedbackAddressAboveZero) {
+TEST(Open_NoFeedbackUrbsUnlessAsyncWithAFeedbackAddressAboveZero) {
     for (int sync : {UAC_SYNC_NONE, UAC_SYNC_ADAPTIVE, UAC_SYNC_SYNCHRONOUS}) {
         uac_stream_config c = HsAsync48();  // keeps its feedback endpoint address: only ASYNC reads it
         c.sync = sync;
         Rig r(c, 8);
         CHECK_EQ(r.Open(), UAC_OK);
+        CHECK_EQ(r.k.FeedbackSubmitCount(), 0);
         CHECK_EQ(uac_stream_start(r.s), UAC_OK);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         CHECK_EQ(r.k.FeedbackSubmitCount(), 0);
@@ -678,6 +734,7 @@ TEST(Start_NoFeedbackUrbsUnlessAsyncWithAFeedbackAddressAboveZero) {
         c.feedback_endpoint_address = addr;
         Rig r(c, 8);
         CHECK_EQ(r.Open(), UAC_OK);
+        CHECK_EQ(r.k.FeedbackSubmitCount(), 0);
         CHECK_EQ(uac_stream_start(r.s), UAC_OK);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         CHECK_EQ(r.k.FeedbackSubmitCount(), 0);
@@ -803,7 +860,7 @@ TEST(Gate_NothingIsSubmittedBelowFiftyMs_ThenAudioFlows_FeedbackStillGoesOutFirs
     CHECK_EQ(gate, 2400);
     r.src.Feed(gate - 1);
     CHECK_EQ(uac_stream_start(r.s), UAC_OK);
-    CHECK(r.k.WaitFeedbackSubmits(4));  // the feedback URBs go out before the worker is spawned
+    CHECK_EQ(r.k.FeedbackSubmitCount(), 4);  // the feedback URBs went out at open, before the worker was spawned
     const auto t0 = std::chrono::steady_clock::now();
     while (r.src.AvailableCalls() < 200 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1518,10 +1575,10 @@ TEST(Dop_StreamPacksDsdOverPcm_AtOneTwoThreeFourEightChannels_AudioMarkersAltern
         for (int domain : {UAC_DOMAIN_DOP_MSB, UAC_DOMAIN_DOP_LSB}) {
             const bool lsb = domain == UAC_DOMAIN_DOP_LSB;
             const uac_stream_config cfg = DopCfg(domain, ch, 176400, true);
-            Rig r(cfg, 2 * ch);
+            Rig r(cfg, 3 * ch);
             CHECK_EQ(r.Open(), UAC_OK);
             const int frames = GateFrames(cfg) + 5 | 1;  // odd, and past the startup gate
-            r.src.Feed(frames);
+            r.FeedDop(frames, lsb);
             CHECK_EQ(uac_stream_start(r.s), UAC_OK);
             int completed = 0;
             CHECK(r.PumpUntilIdleCount(8, &completed));
@@ -1547,10 +1604,10 @@ TEST(Dop_IdleTilesAPersistentOffsetAcrossUrbs_AnAlwaysOddIdleSize_168000Hz_AtEve
     for (int ch : {1, 2, 3, 4, 8}) {
         for (int domain : {UAC_DOMAIN_DOP_MSB, UAC_DOMAIN_DOP_LSB}) {
             const uac_stream_config cfg = DopCfg(domain, ch, 168000, true);
-            Rig r(cfg, 2 * ch);
+            Rig r(cfg, 3 * ch);
             CHECK_EQ(r.Open(), UAC_OK);
             const int frames = GateFrames(cfg) + 1;
-            r.src.Feed(frames);
+            r.FeedDop(frames, domain == UAC_DOMAIN_DOP_LSB);
             CHECK_EQ(uac_stream_start(r.s), UAC_OK);
             int completed = 0;
             CHECK(r.PumpUntilIdleCount(6, &completed));
@@ -1573,15 +1630,15 @@ TEST(Dop_AudioMarkersContinueAcrossAnIdleGap_IdleNeverTouchesThePhase_AndIdleKee
     for (int domain : {UAC_DOMAIN_DOP_MSB, UAC_DOMAIN_DOP_LSB}) {
         const bool lsb = domain == UAC_DOMAIN_DOP_LSB;
         const uac_stream_config cfg = HsDop(domain);
-        Rig r(cfg, 4);
+        Rig r(cfg, 6);
         CHECK_EQ(r.Open(), UAC_OK);
         const int first = GateFrames(cfg) + 6 | 1;  // odd: the audio ends on an odd marker phase
         const int second = 777;                      // odd again
-        r.src.Feed(first);
+        r.FeedDop(first, lsb);
         CHECK_EQ(uac_stream_start(r.s), UAC_OK);
         int next = 0;
         CHECK(PumpUntilIdle(r, 5, &next));  // audio, then five idle URBs
-        r.src.Feed(second);                 // the stream is running: the source has audio again
+        r.FeedDop(second, lsb);             // the stream is running: the source has audio again
         for (int guard = 0; guard < 4000 && r.src.Frames() > 0; guard++) {
             CHECK(r.k.WaitOutSubmits(next + 1, 2000));
             r.k.CompleteOut(1);
@@ -1618,10 +1675,10 @@ TEST(Dop_PauseAndResume_AudioPhaseAndTheIdleOffsetBothPersist_AudioFollowsTheAud
     // carries on from the last audio frame, and (after the realign at pause) idle follows the audio's next marker.
     for (int extra : {1, 2}) {  // audio of odd and of even length
         const uac_stream_config cfg = DopCfg(UAC_DOMAIN_DOP_MSB, 1, 175000, false);
-        Rig r(cfg, 2);
+        Rig r(cfg, 3);
         CHECK_EQ(r.Open(), UAC_OK);
         const int first = GateFrames(cfg) + extra;
-        r.src.Feed(first);
+        r.FeedDop(first, false);
         CHECK_EQ(uac_stream_start(r.s), UAC_OK);
         int completed = 0;
         CHECK(r.PumpUntilIdleCount(2, &completed));
@@ -1629,7 +1686,7 @@ TEST(Dop_PauseAndResume_AudioPhaseAndTheIdleOffsetBothPersist_AudioFollowsTheAud
         CHECK_EQ(uac_stream_pause(r.s), UAC_OK);
         CHECK_EQ(uac_stream_resume(r.s), UAC_OK);
         const int second = 3001;
-        r.src.Feed(second);
+        r.FeedDop(second, false);
         for (int guard = 0; guard < 400 && r.src.Frames() > 0; guard++) {
             const int n = r.k.OutSubmitCount();
             r.k.CompleteOut(1000);
@@ -1651,13 +1708,14 @@ TEST(Dop_PauseAndResume_AudioPhaseAndTheIdleOffsetBothPersist_AudioFollowsTheAud
         CHECK(found);
     }
 }
-TEST(Dop_ARefusedAudioUrbStillAdvancesTheMarkerPhase_NothingIsRestored) {
+TEST(Dop_ARefusedAudioUrbDropsItsFramesAndTheMarkersAfterItKeepTheAlternationTheyWerePackedWith) {
     // 176.4 kHz at 8000 packets/s: 22 frames per packet and a 23rd on every 20th packet, so the third URB
-    // (packets 17..24) holds an odd 177 frames. Refuse that URB: its frames left the source and its phase moved.
-    Rig r(HsDop(UAC_DOMAIN_DOP_MSB), 4);
+    // (packets 17..24) holds an odd 177 frames. Refuse that URB: its frames left the source, and the frames after
+    // them were packed with the markers they carry, so the wire shows the alternation as if nothing was dropped.
+    Rig r(HsDop(UAC_DOMAIN_DOP_MSB), 6);
     r.k.submit_script = {0, 0, EIO};
     CHECK_EQ(r.Open(), UAC_OK);
-    r.src.Feed(GateFrames(HsDop(UAC_DOMAIN_DOP_MSB)) + 8);
+    r.FeedDop(GateFrames(HsDop(UAC_DOMAIN_DOP_MSB)) + 8, false);
     CHECK_EQ(uac_stream_start(r.s), UAC_OK);
     CHECK(r.Pump(3));  // two accepted URBs, the refused one, then the accepted fourth attempt
     CHECK(r.k.WaitOutSubmits(3, 3000));
@@ -1667,9 +1725,10 @@ TEST(Dop_ARefusedAudioUrbStillAdvancesTheMarkerPhase_NothingIsRestored) {
     if (urbs.size() >= 3) {
         CHECK_EQ(urbs[0].data.size(), static_cast<size_t>(176 * 6));
         CHECK_EQ(urbs[1].data.size(), static_cast<size_t>(176 * 6));
-        // 176 + 176 + 177 frames were packed: the phase is odd, so the next accepted URB starts on 0xFA. A restore
-        // would have started it on 0x05.
+        // 176 + 176 + 177 frames left the source, so the next accepted URB starts at frame 529, an odd one: 0xFA.
         CHECK_EQ(static_cast<int>(urbs[2].data[2]), 0xFA);
+        const int n = static_cast<int>(urbs[2].data.size() / 6);
+        CHECK(urbs[2].data == WantDop(static_cast<size_t>(529) * 4, n, false, false));
     }
 }
 // ---------------------------------------------------------------------------------------------------------
@@ -1846,6 +1905,7 @@ TEST(Drain_FeedbackStaysReportedActiveWhileAFeedbackSlotIsRetainedAfterTheClose)
         CHECK(r.k.PendingFeedback() >= 1);
         CHECK_EQ(r.Counters().feedback_active, static_cast<int64_t>(1));
         CHECK_EQ(r.Counters().drain_timeouts >= 1, true);
+        ReclaimRetained(r);
     }
     {
         Rig r(HsAsync48(), 8);
@@ -1891,12 +1951,14 @@ TEST(Wedge_ACloseOnAKernelThatNeverReturnsTheUrbsNeverFreesThem) {
     for (usbdevfs_urb* u : held) intact = intact && u->usercontext == marker;
     CHECK(intact);
     for (void* p : churn) std::free(p);
+    ReclaimRetained(r);
 }
 
 TEST(Counters_FeedbackErrnoIsKept_AndAFailedFeedbackSubmitIsRetriedEveryWorkerIteration) {
     Rig r(HsAsync48(), 8);
+    r.k.feedback_submit_fail_errno = ENODEV;  // refused from the open's own submits on
     CHECK_EQ(r.Open(), UAC_OK);
-    r.k.feedback_submit_fail_errno = ENODEV;
+    CHECK_EQ(r.Counters().feedback_last_errno, static_cast<int64_t>(ENODEV));
     r.src.Feed(20000);
     CHECK_EQ(uac_stream_start(r.s), UAC_OK);
     CHECK(r.WaitCounter(&Cnt::feedback_last_errno, 1));
@@ -1960,6 +2022,8 @@ TEST(Unplug_MidStream_ENODEVOnSubmitAndReap_TheWorkerKeepsLooping_DeviceLostAndT
     CHECK(st == UAC_OK || st == UAC_ERR_DRAIN);
     uac_stream_close(r.s);
     CHECK_EQ(r.k.Closes().size(), static_cast<size_t>(1));
+    r.k.Replug();
+    ReclaimRetained(r);
 }
 namespace {
 // A source that calls the stream from inside its own callbacks, on the worker thread.
@@ -2044,6 +2108,8 @@ TEST(Reap_ANullReapedPointerEndsEveryReapLoop_NothingHangs) {
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
     uac_stream_close(r.s);
     CHECK_EQ(r.k.Closes().size(), static_cast<size_t>(1));
+    r.k.reap_returns_null = false;
+    ReclaimRetained(r);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -2062,7 +2128,7 @@ TEST(Pause_DrainsTheQueue_ThenSendsIdleWithNoPullAndNoSleep_AndCountsPauseSilenc
     const int in_flight = r.k.PendingOut();
     CHECK(in_flight >= 3);
     const int reaps_before = r.k.ReapCount();
-    CHECK_EQ(uac_stream_pause(r.s), UAC_OK);
+    CHECK_EQ(PauseAll(r), UAC_OK);
     // Pause played the queue out, as stop does: every queued URB came back, none was cancelled.
     CHECK(r.k.ReapCount() - reaps_before >= in_flight);
     CHECK_EQ(r.k.DiscardCount(), 0);
@@ -2113,7 +2179,7 @@ TEST(Pause_WithAnEmptySourceTheWorkerSleepsOneMicroframePerIdleUrb_ResumeChanges
     int completed = 0;
     CHECK(r.PumpUntilIdleCount(2, &completed));  // the audio is out and idle runs on its own: underrun idle
     const size_t before_pause = r.k.OutUrbs().size();
-    CHECK_EQ(uac_stream_pause(r.s), UAC_OK);
+    CHECK_EQ(PauseAll(r), UAC_OK);
     completed = static_cast<int>(before_pause);  // pause played the queue out
     const int64_t underrun_at_pause = r.Counters().underrun_events;
     // Paused, source empty: idle goes on and counts to the pause counter, the underrun counter holds still.
@@ -2130,7 +2196,7 @@ TEST(Pause_WithAnEmptySourceTheWorkerSleepsOneMicroframePerIdleUrb_ResumeChanges
     const int64_t paused_frames = k.pause_silence_frames;
     const int64_t underrun_frames = k.underrun_silence_frames;
 
-    CHECK_EQ(uac_stream_resume(r.s), UAC_OK);
+    CHECK_EQ(ResumeAll(r), UAC_OK);
     const int64_t discards = r.k.DiscardCount();
     for (int i = 0; i < 6; i++) {
         CHECK(r.k.WaitOutSubmits(completed + 1, 3000));
@@ -2150,7 +2216,7 @@ TEST(Pause_StopsPullingAtOnce_ResumeGoesBackToTheSource) {
     r.src.Feed(40000);
     CHECK_EQ(uac_stream_start(r.s), UAC_OK);
     CHECK(r.k.WaitOutSubmits(1, 3000));
-    CHECK_EQ(uac_stream_pause(r.s), UAC_OK);
+    CHECK_EQ(PauseAll(r), UAC_OK);
     const long long pulled = r.src.Pulled();
     // One step: return everything in flight, then wait for the worker's next submit.
     auto step = [&]() {
@@ -2161,7 +2227,7 @@ TEST(Pause_StopsPullingAtOnce_ResumeGoesBackToTheSource) {
     for (int i = 0; i < 4; i++) CHECK(step());  // idle URBs: the worker is paused
     CHECK_EQ(r.src.Pulled(), pulled);
     CHECK(r.Counters().pause_silence_frames > 0);
-    CHECK_EQ(uac_stream_resume(r.s), UAC_OK);
+    CHECK_EQ(ResumeAll(r), UAC_OK);
     bool pulled_again = false;
     for (int i = 0; i < 20 && !pulled_again; i++) {
         CHECK(step());
@@ -2174,9 +2240,9 @@ TEST(Pause_RealignsTheIdlePatternToTheAudiosNextMarker) {
     // cap, so the worker parks after each idle URB and the test sees exactly which URB follows the pause.
     for (int odd_audio : {0, 1}) {
         const uac_stream_config c = DopCfg(UAC_DOMAIN_DOP_MSB, 1, 175000, false);
-        Rig r(c, 2);
+        Rig r(c, 3);
         CHECK_EQ(r.Open(), UAC_OK);
-        r.src.Feed(GateFrames(c) + (odd_audio ? 1 : 2));  // 8751 (odd) or 8752 (even) frames of audio
+        r.FeedDop(GateFrames(c) + (odd_audio ? 1 : 2), false);  // 8751 (odd) or 8752 (even) frames of audio
         CHECK_EQ(uac_stream_start(r.s), UAC_OK);
         int completed = 0;
         // Odd audio: two idle URBs go out first, so an unrealigned idle would resume at pattern frame 0 (0x05)
@@ -2185,7 +2251,7 @@ TEST(Pause_RealignsTheIdlePatternToTheAudiosNextMarker) {
         CHECK(r.PumpUntilIdleCount(odd_audio ? 2 : 1, &completed));
         r.k.WaitQuiescentOutAttempts();
         const size_t k_urbs = r.k.OutUrbs().size();
-        CHECK_EQ(uac_stream_pause(r.s), UAC_OK);
+        CHECK_EQ(PauseAll(r), UAC_OK);
         CHECK(r.k.WaitOutSubmits(static_cast<int>(k_urbs) + 1, 3000));
         const auto urbs = r.k.OutUrbs();
         CHECK(urbs.size() > k_urbs);
@@ -2396,7 +2462,7 @@ TEST(Seek_SilenceIsClassifiedSeekBeforePauseBeforeUnderrun) {
     r.src.Feed(GateFrames(FsPcm44()) + 200);
     CHECK_EQ(uac_stream_start(r.s), UAC_OK);
     CHECK(r.k.WaitOutSubmits(1, 3000));
-    CHECK_EQ(uac_stream_pause(r.s), UAC_OK);
+    CHECK_EQ(PauseAll(r), UAC_OK);
     for (int i = 0; i < 4; i++) CHECK(Step(r));
     r.k.WaitQuiescentOutAttempts();
     FlushCtx ctx{&r.src, &r.k};
@@ -2412,7 +2478,7 @@ TEST(Seek_SilenceIsClassifiedSeekBeforePauseBeforeUnderrun) {
     CHECK_EQ(after.underrun_events, before.underrun_events);
 
     // Resume while still seeking (the source is below the low water): still seek silence, never underrun.
-    CHECK_EQ(uac_stream_resume(r.s), UAC_OK);
+    CHECK_EQ(ResumeAll(r), UAC_OK);
     const Cnt mid = r.Counters();
     for (int i = 0; i < 4; i++) CHECK(Step(r));
     const Cnt end = r.Counters();
@@ -2427,11 +2493,11 @@ TEST(Seek_SetDopMarkerSetsTheTrackParity_TheIdleRealignedWithTheOldOne_AllFourPh
     for (int first_burst_extra : {1, 2}) {      // 8751 (odd) and 8752 (even) frames of the first burst
         for (int new_even : {1, 0}) {
             const uac_stream_config cfg = DopCfg(UAC_DOMAIN_DOP_MSB, 1, 175000, false);
-            Rig r(cfg, 2);
+            Rig r(cfg, 3);
             CHECK_EQ(r.Open(), UAC_OK);
             const int f1 = GateFrames(cfg) + first_burst_extra;
             CHECK_EQ(GateFrames(cfg), 8750);
-            r.src.Feed(f1);
+            r.FeedDop(f1, false);
             CHECK_EQ(uac_stream_start(r.s), UAC_OK);
             int completed = 0;
             CHECK(r.PumpUntilIdleCount(2, &completed));
@@ -2445,7 +2511,7 @@ TEST(Seek_SetDopMarkerSetsTheTrackParity_TheIdleRealignedWithTheOldOne_AllFourPh
 
             // The seek's position: more than the low water (26250 bytes = 8750 frames) of new audio.
             const int f2 = 8750 + 12;
-            r.src.Feed(f2);
+            r.FeedDop(f2, false);  // the marker was set before these frames were written
             size_t first_audio = 0;
             for (int guard = 0; guard < 60 && first_audio == 0; guard++) {
                 CHECK(Step(r));
@@ -2559,7 +2625,7 @@ TEST(Stop_WhilePaused_TheTailIsGracefulNotPause_AndPauseSilenceStopsGrowing) {
     r.src.Feed(40000);
     CHECK_EQ(uac_stream_start(r.s), UAC_OK);
     CHECK(r.k.WaitOutSubmits(1, 3000));
-    CHECK_EQ(uac_stream_pause(r.s), UAC_OK);
+    CHECK_EQ(PauseAll(r), UAC_OK);
     r.k.WaitQuiescentOutAttempts();
     const Cnt before = r.Counters();
     CHECK(before.pause_silence_frames > 0);
@@ -2689,11 +2755,11 @@ TEST(Stop_AfterAFlush_DoPTailContinuesTheMarkerAlternationFromTheLastAudioFrame_
             const bool lsb = domain == UAC_DOMAIN_DOP_LSB;
             if (lsb && extra == 2) continue;  // the byte order does not depend on the phase: keep the test under a second
             const uac_stream_config cfg = DopCfg(domain, 1, 175000, false);
-            Rig r(cfg, 2);
+            Rig r(cfg, 3);
             r.k.play_on_control_sleep = true;
             CHECK_EQ(r.Open(), UAC_OK);
             const int frames = GateFrames(cfg) + extra;
-            r.src.Feed(frames);
+            r.FeedDop(frames, lsb);
             CHECK_EQ(uac_stream_start(r.s), UAC_OK);
             int completed = 0;
             CHECK(r.PumpUntilIdleCount(2, &completed));
@@ -2726,4 +2792,1363 @@ TEST(Stop_AfterAFlush_DoPTailContinuesTheMarkerAlternationFromTheLastAudioFrame_
             CHECK(c.seek_silence_frames >= 440);
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Following the device's own capture stream (an asynchronous playback endpoint with no feedback endpoint)
+// ---------------------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr int kCapEp = 0x82;
+
+// High speed, 48 kHz, 2 x 32-bit asynchronous endpoint, no feedback endpoint; the capture description is interface 2
+// alternate 1, endpoint 0x82, 48-byte packets of 6-byte frames. A capture URB is 128 packets.
+uac_stream_config AnsHs48() {
+    uac_stream_config c = HsAsync48();
+    c.feedback_endpoint_address = 0;
+    c.feedback_max_packet_bytes = 0;
+    c.feedback_size_hint = 0;
+    c.feedback_discovery_permitted = 0;
+    c.capture_interface_number = 2;
+    c.capture_alt_setting = 1;
+    c.capture_endpoint_address = kCapEp;
+    c.capture_max_packet_size = 48;
+    c.capture_bytes_per_frame = 6;
+    c.answering_permitted = 1;
+    return c;
+}
+
+// Full speed, 44.1 kHz, S16 stereo, asynchronous, capture packets of 4-byte frames. A capture URB is 16 packets.
+uac_stream_config AnsFs44() {
+    uac_stream_config c = FsPcm44();
+    c.sync = UAC_SYNC_ASYNC;
+    c.feedback_endpoint_address = 0;
+    c.feedback_max_packet_bytes = 0;
+    c.feedback_size_hint = 0;
+    c.feedback_discovery_permitted = 0;
+    c.capture_interface_number = 2;
+    c.capture_alt_setting = 1;
+    c.capture_endpoint_address = kCapEp;
+    c.capture_max_packet_size = 300;
+    c.capture_bytes_per_frame = 4;
+    c.answering_permitted = 1;
+    return c;
+}
+
+// Gives the kernel the interface map, so that a capture alternate 0 completes only the capture URBs.
+void MapEndpoints(Rig& r) {
+    r.k.endpoint_interface = {{r.cfg.endpoint_address, r.cfg.interface_number}, {kCapEp, 2}};
+}
+
+// A device whose capture endpoint carries `rate` frames a second at `pps` packets a second.
+struct Device {
+    double rate;
+    int pps;
+    long long next = 0;
+    std::vector<int> Window(int packets) {
+        std::vector<int> w;
+        for (int p = 0; p < packets; p++, next++) {
+            w.push_back(static_cast<int>(std::floor((next + 1) * rate / pps) - std::floor(next * rate / pps)));
+        }
+        return w;
+    }
+};
+
+// The smoothing after n in-band samples of the same value, from the nominal seed.
+double SmoothedAfterN(double seed, double sample, int n) {
+    double v = seed;
+    for (int i = 0; i < n; i++) v = 0.99 * v + 0.01 * sample;
+    return v;
+}
+
+// Completes the oldest pending capture URB with the given window, once one is pending.
+bool Deliver(Rig& r, const std::vector<int>& frames) {
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3)) {
+        if (r.k.CompleteCaptureFrames(frames, r.cfg.capture_bytes_per_frame)) return true;
+        std::this_thread::yield();
+    }
+    return false;
+}
+
+// Starts the stream with enough audio to open the startup gate (windows are reaped after that).
+void StartRunning(Rig& r) {
+    r.src.Feed(40000);
+    CHECK_EQ(uac_stream_start(r.s), UAC_OK);
+    CHECK(r.k.WaitOutSubmits(1, 3000));
+}
+
+int CapturePacketsOf(const uac_stream_config& c) { return c.packet_rate_hz == 8000 ? 128 : 16; }
+
+// Delivers `n` windows of the device and waits for each to be reaped. Returns false if one never was.
+bool DeliverWindows(Rig& r, Device& d, int n) {
+    for (int i = 0; i < n; i++) {
+        const int64_t before = r.Counters().feedback_reaped;
+        if (!Deliver(r, d.Window(CapturePacketsOf(r.cfg)))) return false;
+        if (!r.WaitCounter(&Cnt::feedback_reaped, before + 1)) return false;
+    }
+    return true;
+}
+
+// Plays `n` OUT URBs out one at a time, so that the worker sizes new ones.
+void PlayOut(Rig& r, int n) {
+    const int base = r.k.OutSubmitCount();
+    for (int i = 0; i < n; i++) {
+        CHECK(r.k.WaitOutSubmits(base + i, 3000));  // the queue is capped: the next URB goes out after a completion
+        r.k.CompleteOut(1);
+    }
+    CHECK(r.k.WaitOutSubmits(base + n, 3000));
+}
+
+std::vector<int> LengthsFromUrb(const Rig& r, size_t first_urb) {
+    std::vector<int> out;
+    const auto urbs = r.k.OutUrbs();
+    for (size_t i = first_urb; i < urbs.size(); i++) out.insert(out.end(), urbs[i].packet_lengths.begin(), urbs[i].packet_lengths.end());
+    return out;
+}
+
+}  // namespace
+
+TEST(Answering_OpenSelectsTheCaptureAlternateAndSubmitsFourUrbs_HighSpeed) {
+    Rig r(AnsHs48(), 8);
+    CHECK_EQ(r.Open(), UAC_OK);
+    const auto ev = r.k.Events();
+    // dup, playback alt 0, 50 ms, playback alt 1, capture alt 1, one 150 ms dwell, then the four capture URBs.
+    CHECK_EQ(ev.size(), static_cast<size_t>(10));
+    if (ev.size() == 10) {
+        CHECK(ev[0].kind == 'D');
+        CHECK(ev[1].kind == 'S' && ev[1].a == 1 && ev[1].b == 0);
+        CHECK(ev[2].kind == 'Z' && ev[2].a == 50000);
+        CHECK(ev[3].kind == 'S' && ev[3].a == 1 && ev[3].b == 1 && ev[3].c == 0);
+        CHECK(ev[4].kind == 'S' && ev[4].a == 2 && ev[4].b == 1 && ev[4].c == 0);
+        CHECK(ev[5].kind == 'Z' && ev[5].a == 150000);
+        for (size_t i = 6; i < 10; i++) CHECK(ev[i].kind == 'U' && ev[i].a == kCapEp && ev[i].b == 128);
+    }
+    const auto urbs = r.k.FeedbackUrbs();
+    CHECK_EQ(urbs.size(), static_cast<size_t>(4));
+    for (const auto& u : urbs) {
+        CHECK_EQ(u.endpoint, kCapEp);
+        CHECK_EQ(u.type, static_cast<int>(USBDEVFS_URB_TYPE_ISO));
+        CHECK((u.flags & USBDEVFS_URB_ISO_ASAP) != 0);
+        CHECK_EQ(u.packets, 128);
+        CHECK_EQ(u.buffer_length, 128 * 48);
+        CHECK_EQ(u.first_packet_length, 48);
+        for (int len : u.packet_lengths) CHECK_EQ(len, 48);
+    }
+    // Four distinct URBs, four distinct buffers.
+    const auto ptrs = r.k.PendingFeedbackPtrs();
+    CHECK_EQ(ptrs.size(), static_cast<size_t>(4));
+    std::set<void*> distinct_urbs, distinct_buffers;
+    for (usbdevfs_urb* u : ptrs) {
+        distinct_urbs.insert(u);
+        distinct_buffers.insert(u->buffer);
+    }
+    CHECK_EQ(distinct_urbs.size(), static_cast<size_t>(4));
+    CHECK_EQ(distinct_buffers.size(), static_cast<size_t>(4));
+    const Cnt c = r.Counters();
+    CHECK_EQ(c.answering_cause, static_cast<int64_t>(1));
+    CHECK_EQ(c.feedback_active, static_cast<int64_t>(1));
+    CHECK_EQ(c.feedback_submitted, static_cast<int64_t>(4));
+    CHECK_EQ(c.feedback_rate_q16, static_cast<int64_t>(0));  // no sample yet
+    CHECK_EQ(c.feedback_trusted, static_cast<int64_t>(0));
+}
+
+TEST(Answering_OpenSelectsTheCaptureAlternateAndSubmitsFourUrbs_FullSpeed) {
+    Rig r(AnsFs44(), 4);
+    CHECK_EQ(r.Open(), UAC_OK);
+    const auto urbs = r.k.FeedbackUrbs();
+    CHECK_EQ(urbs.size(), static_cast<size_t>(4));
+    for (const auto& u : urbs) {
+        CHECK_EQ(u.endpoint, kCapEp);
+        CHECK_EQ(u.packets, 16);
+        CHECK_EQ(u.buffer_length, 16 * 300);
+        CHECK_EQ(u.first_packet_length, 300);
+    }
+    CHECK_EQ(r.Counters().answering_cause, static_cast<int64_t>(1));
+}
+
+TEST(Answering_BeforeAnySampleThePacketsAreNominal_AndTheRateReadsZero) {
+    Rig r(AnsHs48(), 8);
+    MapEndpoints(r);
+    CHECK_EQ(r.Open(), UAC_OK);
+    StartRunning(r);
+    PlayOut(r, 20);
+    const std::vector<int> lens = LengthsFromUrb(r, 0);
+    CHECK(!lens.empty());
+    for (int len : lens) CHECK_EQ(len, 48);  // 6 frames of 8 bytes: 48000 / 8000
+    const Cnt c = r.Counters();
+    CHECK_EQ(c.feedback_rate_q16, static_cast<int64_t>(0));
+    CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(0));
+    CHECK_EQ(c.feedback_reaped, static_cast<int64_t>(0));
+}
+
+TEST(Answering_WindowsBetweenOpenAndStartStayUnreaped) {
+    Rig r(AnsHs48(), 8);
+    MapEndpoints(r);
+    CHECK_EQ(r.Open(), UAC_OK);
+    Device d{48062.5, 8000};
+    CHECK(Deliver(r, d.Window(128)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_EQ(r.Counters().feedback_reaped, static_cast<int64_t>(0));
+    CHECK_EQ(r.k.UnreapedCompleted(), 1);
+    StartRunning(r);
+    CHECK(r.WaitCounter(&Cnt::feedback_reaped, 1));
+    CHECK_EQ(r.Counters().feedback_convergence, static_cast<int64_t>(1));
+}
+
+TEST(Answering_SixtyFourWindowsGrantTrust_HighSpeed_AndTheOutPacketsFollowTheDevice) {
+    Rig r(AnsHs48(), 8);
+    MapEndpoints(r);
+    CHECK_EQ(r.Open(), UAC_OK);
+    StartRunning(r);
+    Device d{48062.5, 8000};  // 769 frames a window
+    CHECK(DeliverWindows(r, d, 63));
+    Cnt c = r.Counters();
+    CHECK_EQ(c.feedback_reaped, static_cast<int64_t>(63));
+    CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(63));
+    CHECK_EQ(c.feedback_trusted, static_cast<int64_t>(0));
+    CHECK_EQ(c.feedback_anomalies, static_cast<int64_t>(0));
+    CHECK(DeliverWindows(r, d, 1));
+    c = r.Counters();
+    CHECK_EQ(c.feedback_reaped, static_cast<int64_t>(64));
+    CHECK_EQ(c.feedback_trusted, static_cast<int64_t>(1));
+    const double expected = SmoothedAfterN(48000.0, 48062.5, 64);
+    CHECK(std::fabs(static_cast<double>(c.feedback_rate_q16) - expected * 65536.0) <= 2.0);
+    // The URBs submitted after trust are sized by the followed rate: 6 or 7 frames, 48 or 56 bytes.
+    const size_t first = r.k.OutUrbs().size() + 4;  // those already queued were sized before trust
+    PlayOut(r, 420);
+    const std::vector<int> lens = LengthsFromUrb(r, first);
+    CHECK(lens.size() >= 3000);
+    long long frames = 0;
+    int sevens = 0;
+    for (int len : lens) {
+        CHECK(len == 48 || len == 56);
+        frames += len / 8;
+        if (len == 56) sevens++;
+    }
+    CHECK(sevens >= 1);
+    CHECK(std::fabs(static_cast<double>(frames) - expected / 8000.0 * static_cast<double>(lens.size())) <= 3.0);
+}
+
+TEST(Answering_SixtyFourWindowsGrantTrust_FullSpeed_AndTheOutPacketsFollowTheDevice) {
+    Rig r(AnsFs44(), 4);
+    MapEndpoints(r);
+    CHECK_EQ(r.Open(), UAC_OK);
+    StartRunning(r);
+    Device d{44122.05, 1000};  // 500 ppm above nominal; 16 packets a window
+    CHECK(DeliverWindows(r, d, 63));
+    Cnt c = r.Counters();
+    CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(63));
+    CHECK_EQ(c.feedback_trusted, static_cast<int64_t>(0));
+    CHECK(DeliverWindows(r, d, 1));
+    c = r.Counters();
+    CHECK_EQ(c.feedback_reaped, static_cast<int64_t>(64));
+    CHECK_EQ(c.feedback_trusted, static_cast<int64_t>(1));
+    // A 16-packet window holds 705 or 706 frames, so each sample is off by up to 20 Hz and the smoothing averages
+    // them: it lands within 5 Hz of the smoothing of the exact rate.
+    const double exact = SmoothedAfterN(44100.0, 44122.05, 64);
+    const double expected = static_cast<double>(c.feedback_rate_q16) / 65536.0;
+    CHECK(std::fabs(expected - exact) <= 5.0);
+    CHECK(expected > 44100.0);
+    const size_t first = r.k.OutUrbs().size() + 4;
+    PlayOut(r, 420);
+    const std::vector<int> lens = LengthsFromUrb(r, first);
+    // The cap at the queue depth now and then cuts a packet short: only whole 44- and 45-frame packets are counted.
+    // The share of 45-frame packets is the fractional part of the followed rate per packet.
+    int whole = 0, longer = 0;
+    for (int len : lens) {
+        if (len == 176 || len == 180) whole++;
+        if (len == 180) longer++;
+    }
+    CHECK(whole >= 800);
+    CHECK(whole > 0 && std::fabs(static_cast<double>(longer) / whole - (expected / 1000.0 - 44.0)) <= 0.04);
+}
+
+TEST(Answering_TheWindowRuleThroughTheCounters) {
+    Rig r(AnsHs48(), 8);
+    MapEndpoints(r);
+    CHECK_EQ(r.Open(), UAC_OK);
+    StartRunning(r);
+    int64_t reaped = 0;
+    const auto deliver = [&](const std::vector<uactest::InPacket>& w) {
+        CHECK(r.k.CompleteCapture(w));
+        reaped++;
+        CHECK(r.WaitCounter(&Cnt::feedback_reaped, reaped));
+    };
+    const uactest::InPacket six{0, 36};
+    // Before the stream has started, a window with an empty packet is an empty reap: no anomaly, no credit.
+    {
+        std::vector<uactest::InPacket> w(128, six);
+        w[3] = {0, 0};
+        deliver(w);
+        Cnt c = r.Counters();
+        CHECK_EQ(c.feedback_empty_reaps, static_cast<int64_t>(1));
+        CHECK_EQ(c.feedback_anomalies, static_cast<int64_t>(0));
+        CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(0));
+        CHECK_EQ(c.feedback_rate_q16, static_cast<int64_t>(0));
+    }
+    deliver({six});  // a clean window starts the stream
+    CHECK_EQ(r.Counters().feedback_convergence, static_cast<int64_t>(1));
+    // 63 good packets of 128 is a delivery fault: one anomaly, nothing else moves.
+    {
+        std::vector<uactest::InPacket> w(128, uactest::InPacket{-71, 36});
+        for (int p = 0; p < 63; p++) w[static_cast<size_t>(p)] = six;
+        deliver(w);
+        const Cnt c = r.Counters();
+        CHECK_EQ(c.feedback_anomalies, static_cast<int64_t>(1));
+        CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(1));
+        CHECK_EQ(c.feedback_empty_reaps, static_cast<int64_t>(1));
+    }
+    // 64 good packets is enough: the sample is formed from the good packets alone.
+    {
+        std::vector<uactest::InPacket> w(128, uactest::InPacket{-71, 36});
+        for (int p = 0; p < 64; p++) w[static_cast<size_t>(p)] = six;
+        deliver(w);
+        const Cnt c = r.Counters();
+        CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(2));
+        CHECK_EQ(c.feedback_anomalies, static_cast<int64_t>(1));
+    }
+    // A zero-length packet among good ones leaves 762 frames in the window against 768: out of band, an anomaly.
+    {
+        std::vector<uactest::InPacket> w(128, six);
+        w[40] = {0, 0};
+        deliver(w);
+        const Cnt c = r.Counters();
+        CHECK_EQ(c.feedback_anomalies, static_cast<int64_t>(2));
+        CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(2));
+    }
+    // A rate far from the nominal one is an anomaly too, and discovery stays off.
+    deliver({uactest::InPacket{0, 12}});
+    {
+        const Cnt c = r.Counters();
+        CHECK_EQ(c.feedback_anomalies, static_cast<int64_t>(3));
+        CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(2));
+        CHECK_EQ(c.feedback_discovery, static_cast<int64_t>(0));
+        CHECK_EQ(c.feedback_shift, static_cast<int64_t>(0));
+        CHECK_EQ(c.feedback_width_arrived, static_cast<int64_t>(0));
+        CHECK_EQ(c.feedback_trusted, static_cast<int64_t>(0));
+        CHECK_EQ(c.answering_cause, static_cast<int64_t>(1));
+    }
+}
+
+TEST(Answering_TheExplicitPathIsUnchangedByTheCaptureWork) {
+    Rig r(HsAsync48(), 8);
+    CHECK_EQ(r.Open(), UAC_OK);
+    CHECK_EQ(r.Counters().answering_cause, static_cast<int64_t>(0));
+    for (const auto& u : r.k.FeedbackUrbs()) {
+        CHECK_EQ(u.endpoint, 0x81);
+        CHECK_EQ(u.packets, 1);
+        CHECK_EQ(u.buffer_length, 4);
+    }
+    StartRunning(r);
+    const uint8_t sample[4] = {0x00, 0x00, 0x06, 0x00};  // 6.0 frames a packet, 10.14: 48 kHz
+    CHECK(r.k.CompleteFeedback(sample, 4));
+    CHECK(r.WaitCounter(&Cnt::feedback_reaped, 1));
+    const Cnt c = r.Counters();
+    CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(1));
+    CHECK_EQ(c.feedback_width_arrived, static_cast<int64_t>(4));
+    CHECK_EQ(c.feedback_rate_q16, static_cast<int64_t>(48000) * 65536);  // the first sample seeds the smoothing
+    CHECK_EQ(c.answering_cause, static_cast<int64_t>(0));
+}
+
+TEST(Answering_TheCauseCounter_OffFollowingIncompleteRefusedNoMemoryNoSubmit) {
+    // 0: not permitted, whatever the description says.
+    {
+        uac_stream_config c = AnsHs48();
+        c.answering_permitted = 0;
+        Rig r(c, 8);
+        CHECK_EQ(r.Open(), UAC_OK);
+        CHECK_EQ(r.Counters().answering_cause, static_cast<int64_t>(0));
+        CHECK_EQ(r.k.FeedbackSubmitCount(), 0);
+        CHECK_EQ(Count(r.k.Events(), 'S'), 2);
+    }
+    // 2: every gap in the description, with no capture select and no URB.
+    const struct {
+        const char* what;
+        void (*mutate)(uac_stream_config&);
+    } gaps[] = {
+        {"no capture interface", [](uac_stream_config& c) { c.capture_interface_number = -1; }},
+        {"capture interface is the playback one", [](uac_stream_config& c) { c.capture_interface_number = 1; }},
+        {"capture alternate 0", [](uac_stream_config& c) { c.capture_alt_setting = 0; }},
+        {"capture endpoint is an OUT endpoint", [](uac_stream_config& c) { c.capture_endpoint_address = 0x02; }},
+        {"no frame size", [](uac_stream_config& c) { c.capture_bytes_per_frame = 0; }},
+        {"packet smaller than a frame", [](uac_stream_config& c) { c.capture_max_packet_size = 5; }},
+        {"packet above 3072", [](uac_stream_config& c) { c.capture_max_packet_size = 3073; }},
+    };
+    for (const auto& g : gaps) {
+        uac_stream_config c = AnsHs48();
+        g.mutate(c);
+        Rig r(c, 8);
+        CHECK_EQ(r.Open(), UAC_OK);
+        if (r.Counters().answering_cause != 2) ::uactest::Fail(__FILE__, __LINE__, std::string("cause: ") + g.what);
+        CHECK_EQ(r.k.FeedbackSubmitCount(), 0);
+        CHECK_EQ(Count(r.k.Events(), 'S'), 2);  // the playback bounce and select only
+        CHECK_EQ(r.Counters().feedback_active, static_cast<int64_t>(0));
+    }
+}
+
+TEST(Answering_ARefusedCaptureSelectIsCauseTwo_NoRetry_AndOnlyAnEinvalSkipsTheAlternateZero) {
+    const int open_errno_clean = [] {
+        Rig r(AnsHs48(), 8);
+        CHECK_EQ(r.Open(), UAC_OK);
+        return uac_last_open_errno();
+    }();
+    for (int err : {EINVAL, EBUSY, EIO, EPROTO}) {
+        Rig r(AnsHs48(), 8);
+        r.k.setinterface_script = {0, 0, err};  // the bounce, the playback select, then the capture select
+        CHECK_EQ(r.Open(), UAC_OK);  // the open goes on without it
+        const auto ev = r.k.Events();
+        CHECK_EQ(Count(ev, 'S'), err == EINVAL ? 3 : 4);  // one capture select, never retried; an alternate 0 after the others
+        int capture_selects = 0;
+        for (const Event& e : ev) {
+            if (e.kind == 'S' && e.a == 2 && e.b == 1) capture_selects++;
+        }
+        CHECK_EQ(capture_selects, 1);
+        if (err != EINVAL) {
+            const Event* last_s = nullptr;
+            for (const Event& e : ev) if (e.kind == 'S') last_s = &e;
+            CHECK(last_s != nullptr && last_s->a == 2 && last_s->b == 0);
+        }
+        CHECK_EQ(r.k.FeedbackSubmitCount(), 0);
+        const Cnt c = r.Counters();
+        CHECK_EQ(c.answering_cause, static_cast<int64_t>(2));
+        CHECK_EQ(c.feedback_active, static_cast<int64_t>(0));
+        CHECK_EQ(uac_last_open_errno(), open_errno_clean);  // the capture refusal does not write the open's errno
+        CHECK((SleepsOf(ev) == std::vector<int>{50000, 150000}));  // the settle, then the one dwell
+    }
+}
+
+TEST(Answering_AFailedAllocationDisarmsOnlyTheCapture_APlaybackOneFailsTheOpen) {
+    int allocs = 0;
+    size_t first_capture_buffer_alloc = 0;
+    {
+        Rig r(AnsHs48(), 8);
+        CHECK_EQ(r.Open(), UAC_OK);
+        const auto sizes = r.k.AllocSizes();
+        allocs = static_cast<int>(sizes.size());
+        for (size_t i = 0; i < sizes.size() && first_capture_buffer_alloc == 0; i++) {
+            if (sizes[i] == static_cast<size_t>(128 * 48)) first_capture_buffer_alloc = i + 1;
+        }
+    }
+    CHECK(allocs > 8);
+    CHECK(first_capture_buffer_alloc > 0);
+    int opened = 0, refused = 0;
+    for (int n = 1; n <= allocs; n++) {
+        Rig r(AnsHs48(), 8);
+        r.k.fail_alloc_nth = n;
+        const uac_status st = r.Open();
+        if (st == UAC_OK) {
+            opened++;
+            CHECK_EQ(r.Counters().answering_cause, static_cast<int64_t>(3));
+            CHECK_EQ(r.k.FeedbackSubmitCount(), 0);
+            CHECK_EQ(Count(r.k.Events(), 'S'), 2);  // no capture select: nothing is touched
+            CHECK_EQ(r.Counters().feedback_active, static_cast<int64_t>(0));
+        } else {
+            refused++;
+            CHECK_EQ(st, UAC_ERR_ALLOC);
+            CHECK(r.s == nullptr);
+        }
+    }
+    CHECK(opened >= 1);
+    CHECK(refused >= 1);
+    // One past the last allocation: nothing fails.
+    Rig r(AnsHs48(), 8);
+    r.k.fail_alloc_nth = allocs + 1;
+    CHECK_EQ(r.Open(), UAC_OK);
+    CHECK_EQ(r.Counters().answering_cause, static_cast<int64_t>(1));
+}
+
+TEST(Answering_ARefusedFirstSubmitIsCauseFour_OneAttemptWhateverTheErrno_NoRetry) {
+    for (int err : {EINVAL, EIO, EBUSY, ENODEV, ENOMEM}) {
+        Rig r(AnsHs48(), 8);
+        r.k.feedback_submit_script = {err};
+        CHECK_EQ(r.Open(), UAC_OK);
+        CHECK_EQ(r.k.FeedbackSubmitAttemptCount(), 1);
+        CHECK_EQ(r.k.FeedbackSubmitCount(), 0);
+        const Cnt c = r.Counters();
+        CHECK_EQ(c.answering_cause, static_cast<int64_t>(4));
+        CHECK_EQ(c.feedback_last_errno, static_cast<int64_t>(err));
+        CHECK_EQ(c.feedback_trusted, static_cast<int64_t>(0));
+        StartRunning(r);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        CHECK_EQ(r.k.FeedbackSubmitAttemptCount(), 1);  // never tried again
+        CHECK_EQ(r.Counters().feedback_rate_q16, static_cast<int64_t>(0));
+    }
+}
+
+TEST(Answering_AResubmitRefusedAfterTrustDisarmsTheFollowing_TheLateReapsAreInert) {
+    Rig r(AnsHs48(), 8);
+    MapEndpoints(r);
+    CHECK_EQ(r.Open(), UAC_OK);
+    StartRunning(r);
+    Device d{48062.5, 8000};
+    CHECK(DeliverWindows(r, d, 63));
+    // Let every resubmit land, then refuse the next one: the one that follows the window that grants trust.
+    CHECK(r.k.WaitFeedbackSubmits(4 + 63));
+    r.k.feedback_submit_script = {EINVAL};
+    CHECK(DeliverWindows(r, d, 1));
+    CHECK(r.WaitCounter(&Cnt::answering_cause, 4));
+    Cnt c = r.Counters();
+    CHECK_EQ(c.answering_cause, static_cast<int64_t>(4));
+    CHECK_EQ(c.feedback_last_errno, static_cast<int64_t>(EINVAL));
+    CHECK_EQ(c.feedback_trusted, static_cast<int64_t>(0));
+    CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(0));
+    // The sizes go back to nominal for URBs sized from now on.
+    const size_t first = r.k.OutUrbs().size() + 4;
+    PlayOut(r, 20);
+    for (int len : LengthsFromUrb(r, first)) CHECK_EQ(len, 48);
+    // No resubmit follows, however long the worker runs.
+    const int attempts = r.k.FeedbackSubmitAttemptCount();
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK_EQ(r.k.FeedbackSubmitAttemptCount(), attempts);
+    // The three windows still queued are reaped and counted, and change nothing.
+    const int64_t reaped = r.Counters().feedback_reaped;
+    CHECK(Deliver(r, d.Window(128)));
+    CHECK(r.WaitCounter(&Cnt::feedback_reaped, reaped + 1));
+    c = r.Counters();
+    CHECK_EQ(c.feedback_trusted, static_cast<int64_t>(0));
+    CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(0));
+    CHECK_EQ(c.feedback_rate_q16, static_cast<int64_t>(0));
+    CHECK_EQ(r.k.FeedbackSubmitAttemptCount(), attempts);
+}
+
+TEST(Answering_AnUnpluggedDeviceDuringTheFollowing_DisarmsAndReportsTheLoss) {
+    Rig r(AnsHs48(), 8);
+    MapEndpoints(r);
+    CHECK_EQ(r.Open(), UAC_OK);
+    StartRunning(r);
+    Device d{48062.5, 8000};
+    CHECK(DeliverWindows(r, d, 5));
+    CHECK(r.k.WaitFeedbackSubmits(4 + 5));
+    // The device goes: the capture resubmit and the next audio URB are both refused with ENODEV. (Unplug() would make
+    // the reap itself fail and hide the window, so the two refusals are scripted.)
+    r.k.feedback_submit_script = {ENODEV};
+    r.k.submit_fail_errno = ENODEV;
+    CHECK(DeliverWindows(r, d, 1));
+    CHECK(r.WaitCounter(&Cnt::answering_cause, 4));
+    r.k.CompleteOut(100);  // room in the queue: the worker builds the next audio URB, and the kernel refuses it
+    CHECK(r.WaitCounter(&Cnt::device_lost, 1));
+    const Cnt c = r.Counters();
+    CHECK_EQ(c.answering_cause, static_cast<int64_t>(4));
+    CHECK_EQ(c.feedback_last_errno, static_cast<int64_t>(ENODEV));
+    CHECK_EQ(c.feedback_trusted, static_cast<int64_t>(0));
+    CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(0));
+    CHECK_EQ(c.device_lost, static_cast<int64_t>(1));
+    CHECK_EQ(c.last_submit_errno, static_cast<int64_t>(ENODEV));
+    r.k.submit_fail_errno = 0;
+}
+
+TEST(Answering_CloseSelectsThePlaybackAlternateZeroFirstThenTheCaptureOne_NoSettleOfItsOwn) {
+    Rig r(AnsHs48(), 8);
+    MapEndpoints(r);
+    CHECK_EQ(r.Open(), UAC_OK);
+    StartRunning(r);
+    const size_t before = r.k.Events().size();
+    uac_stream_close(r.s);
+    const auto ev = r.k.Events();
+    CHECK_EQ(ev.size() - before, static_cast<size_t>(4));
+    if (ev.size() >= before + 4) {
+        CHECK(ev[before].kind == 'S' && ev[before].a == 1 && ev[before].b == 0);      // playback alternate 0
+        CHECK(ev[before + 1].kind == 'S' && ev[before + 1].a == 2 && ev[before + 1].b == 0);  // capture alternate 0
+        CHECK(ev[before + 2].kind == 'Z' && ev[before + 2].a == 50000);               // the one settle
+        CHECK(ev[before + 3].kind == 'C');
+    }
+    CHECK_EQ(r.k.DiscardsOfEndpoint(kCapEp), 4);  // each submitted capture slot is discarded
+    CHECK_EQ(r.k.PendingFeedback(), 0);
+    CHECK_EQ(r.k.PendingOut(), 0);
+    CHECK_EQ(r.k.UnreapedCompleted(), 0);
+    // Everything came back: nothing was retained, and the counters read as they were.
+    const Cnt c = r.Counters();
+    CHECK_EQ(c.answering_cause, static_cast<int64_t>(0));  // the cause is reset by the close
+    CHECK_EQ(c.feedback_active, static_cast<int64_t>(0));
+    uac_stream_close(r.s);
+    CHECK_EQ(r.k.Events().size(), ev.size());
+}
+
+TEST(Answering_ACloseWithoutAStartFreesTheCaptureSlots_AndRetainsThemOnAKernelThatNeverReturnsThem) {
+    {
+        Rig r(AnsHs48(), 8);
+        MapEndpoints(r);
+        CHECK_EQ(r.Open(), UAC_OK);
+        uac_stream_close(r.s);
+        CHECK_EQ(r.k.DiscardsOfEndpoint(kCapEp), 4);
+        CHECK_EQ(r.k.PendingFeedback(), 0);
+        CHECK_EQ(r.k.UnreapedCompleted(), 0);
+    }
+    Rig r(AnsHs48(), 8);
+    MapEndpoints(r);
+    CHECK_EQ(r.Open(), UAC_OK);
+    r.k.wedged = true;
+    const std::vector<usbdevfs_urb*> held = r.k.PendingFeedbackPtrs();
+    CHECK_EQ(held.size(), static_cast<size_t>(4));
+    const void* marker = reinterpret_cast<void*>(static_cast<uintptr_t>(0x5AFEC0DE));
+    for (usbdevfs_urb* u : held) u->usercontext = const_cast<void*>(marker);
+    uac_stream_close(r.s);
+    CHECK_EQ(r.k.PendingFeedback(), 4);  // the kernel kept them
+    uac_stream_close(r.s);
+    uac_stream_free(r.s);
+    r.s = nullptr;
+    std::vector<void*> churn;
+    const size_t urb_size = sizeof(usbdevfs_urb) + 128 * sizeof(usbdevfs_iso_packet_desc);
+    for (int i = 0; i < 400; i++) {
+        churn.push_back(std::calloc(1, urb_size));
+        churn.push_back(std::calloc(1, 128 * 48));
+    }
+    bool intact = true;
+    for (usbdevfs_urb* u : held) intact = intact && u->usercontext == marker;
+    CHECK(intact);  // a slot that had been freed would have come back zeroed
+    for (void* p : churn) std::free(p);
+}
+
+TEST(Answering_ARefusedWorkerStartTearsTheOpenDown_AndLaterCloseAndFreeAreNoOps) {
+    Rig r(AnsHs48(), 8);
+    MapEndpoints(r);
+    CHECK_EQ(r.Open(), UAC_OK);
+    r.src.Feed(40000);
+    r.k.thread_start_fail_errno = EAGAIN;
+    const size_t before = r.k.Events().size();
+    CHECK_EQ(uac_stream_start(r.s), UAC_ERR_THREAD);
+    CHECK_EQ(r.k.ThreadStartCount(), 1);
+    const auto ev = r.k.Events();
+    CHECK_EQ(ev.size() - before, static_cast<size_t>(3));  // capture alternate 0, playback alternate 0, the close: no settle
+    if (ev.size() >= before + 3) {
+        CHECK(ev[before].kind == 'S' && ev[before].a == 2 && ev[before].b == 0);
+        CHECK(ev[before + 1].kind == 'S' && ev[before + 1].a == 1 && ev[before + 1].b == 0);
+        CHECK(ev[before + 2].kind == 'C');
+    }
+    // Each capture URB is discarded when the capture alternate is quiesced and again when the slots that the kernel
+    // returned but nothing reaped are torn down; they are retained, never freed.
+    CHECK_EQ(r.k.DiscardsOfEndpoint(kCapEp), 8);
+    CHECK_EQ(r.k.UnreapedCompleted(), 4);
+    CHECK_EQ(r.Counters().answering_cause, static_cast<int64_t>(0));  // a start that fails resets the cause
+    CHECK_EQ(r.k.Closes().size(), static_cast<size_t>(1));
+    const size_t n = r.k.Events().size();
+    uac_stream_close(r.s);
+    uac_stream_free(r.s);
+    r.s = nullptr;
+    CHECK_EQ(r.k.Events().size(), n);
+    CHECK_EQ(r.k.Closes().size(), static_cast<size_t>(1));
+}
+
+TEST(Answering_TheCountersSurviveCloseAndReadTheSameUntilFree) {
+    Rig r(AnsHs48(), 8);
+    MapEndpoints(r);
+    CHECK_EQ(r.Open(), UAC_OK);
+    StartRunning(r);
+    Device d{48062.5, 8000};
+    CHECK(DeliverWindows(r, d, 70));
+    const Cnt before = r.Counters();
+    CHECK_EQ(before.feedback_trusted, static_cast<int64_t>(1));
+    uac_stream_close(r.s);
+    const Cnt after = r.Counters();
+    CHECK_EQ(before.answering_cause, static_cast<int64_t>(1));
+    CHECK_EQ(after.answering_cause, static_cast<int64_t>(0));  // reset by the close, as the rest of the following state is
+    CHECK_EQ(after.feedback_reaped, before.feedback_reaped);
+    CHECK_EQ(after.feedback_trusted, static_cast<int64_t>(1));
+    CHECK_EQ(after.feedback_rate_q16, before.feedback_rate_q16);
+    CHECK_EQ(after.feedback_convergence, before.feedback_convergence);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The caller's open settings: the bounce, the dwell and the attempt cap
+// ---------------------------------------------------------------------------------------------------------
+
+TEST(OpenSettings_AZeroedSetMeansNoBounceNoDwellAndOneAttempt) {
+    uac_stream_config c = FsPcm44();
+    c.force_alt0_bounce = 0;
+    c.post_select_delay_ms = 0;
+    c.set_interface_attempts = 0;
+    {
+        Rig r(c, 4);
+        CHECK_EQ(r.Open(), UAC_OK);
+        const auto ev = r.k.Events();
+        CHECK_EQ(ev.size(), static_cast<size_t>(2));  // the dup and the one select: no alternate 0, no wait
+        if (ev.size() == 2) CHECK(ev[1].kind == 'S' && ev[1].a == 1 && ev[1].b == 2);
+        CHECK(SleepsOf(ev).empty());
+    }
+    {
+        Rig r(c, 4);
+        r.k.setinterface_script = {EBUSY, 0};  // a retryable refusal is still one attempt
+        CHECK_EQ(r.Open(), UAC_ERR_SET_INTERFACE);
+        CHECK_EQ(Count(r.k.Events(), 'S'), 1);
+        CHECK_EQ(uac_last_open_attempts(), 1);
+        CHECK(SleepsOf(r.k.Events()).empty());
+    }
+}
+
+TEST(OpenSettings_TheBounceAndItsSettleOnlyWhenTheFlagIsSet) {
+    for (int bounce : {0, 1}) {
+        uac_stream_config c = FsPcm44();
+        c.force_alt0_bounce = bounce;
+        Rig r(c, 4);
+        CHECK_EQ(r.Open(), UAC_OK);
+        const auto ev = r.k.Events();
+        CHECK_EQ(Count(ev, 'S'), bounce ? 2 : 1);
+        CHECK((SleepsOf(ev) == (bounce ? std::vector<int>{50000, 150000} : std::vector<int>{150000})));
+        bool alt0 = false;
+        for (const Event& e : ev) alt0 = alt0 || (e.kind == 'S' && e.b == 0);
+        CHECK_EQ(alt0, bounce != 0);
+    }
+}
+
+TEST(OpenSettings_TheDwellOnlyWhenPositive_InTheCallersMilliseconds) {
+    for (int ms : {-5, 0, 7, 400, 500, 9999}) {
+        uac_stream_config c = FsPcm44();
+        c.post_select_delay_ms = ms;
+        Rig r(c, 4);
+        CHECK_EQ(r.Open(), UAC_OK);
+        std::vector<int> want{50000};
+        if (ms > 0) want.push_back(ms * 1000);  // as given
+        if (!(SleepsOf(r.k.Events()) == want)) std::fprintf(stderr, "ms=%d got %zu sleeps first=%d\n", ms, SleepsOf(r.k.Events()).size(), SleepsOf(r.k.Events()).empty() ? -1 : SleepsOf(r.k.Events()).back());
+        CHECK(SleepsOf(r.k.Events()) == want);
+    }
+}
+
+TEST(OpenSettings_TheLargestValuesGoThroughTheOpenWithDefinedResults) {
+    // An attempt cap of INT_MAX, ended at once by a fatal refusal, makes one attempt.
+    {
+        uac_stream_config c = FsPcm44();
+        c.set_interface_attempts = INT_MAX;
+        Rig r(c, 4);
+        r.k.setinterface_script = AfterBounce({EINVAL});
+        CHECK_EQ(r.Open(), UAC_ERR_SET_INTERFACE);
+        CHECK_EQ(uac_last_open_attempts(), 1);
+        CHECK_EQ(Count(r.k.Events(), 'S'), 2);
+    }
+    // A dwell of INT_MAX milliseconds: the open still succeeds and waits a positive time, never a wrapped one.
+    {
+        uac_stream_config c = FsPcm44();
+        c.post_select_delay_ms = INT_MAX;
+        c.set_interface_attempts = INT_MAX;
+        Rig r(c, 4);
+        CHECK_EQ(r.Open(), UAC_OK);
+        const auto sleeps = SleepsOf(r.k.Events());
+        // The wait is split into positive steps whose total is the whole dwell, with no wrap.
+        long long total = 0;
+        bool positive = sleeps.size() >= 2 && sleeps[0] == 50000;
+        for (size_t i = 1; i < sleeps.size(); i++) {
+            positive = positive && sleeps[i] > 0;
+            total += sleeps[i];
+        }
+        CHECK(positive);
+        CHECK_EQ(total, static_cast<long long>(INT_MAX) * 1000);
+    }
+}
+
+TEST(OpenSettings_TheAttemptCapIsTheCallers_BelowOneIsOne_NothingAboveIsCut) {
+    for (int attempts : {-3, 0, 1}) {
+        uac_stream_config c = FsPcm44();
+        c.set_interface_attempts = attempts;
+        Rig r(c, 4);
+        r.k.setinterface_script = AfterBounce({EBUSY, 0});
+        CHECK_EQ(r.Open(), UAC_ERR_SET_INTERFACE);
+        CHECK_EQ(Count(r.k.Events(), 'S'), 2);
+        CHECK_EQ(uac_last_open_attempts(), 1);
+    }
+    {
+        uac_stream_config c = FsPcm44();
+        c.set_interface_attempts = 3;
+        Rig r(c, 4);
+        r.k.setinterface_script = AfterBounce({EBUSY, EBUSY, EBUSY, 0});
+        CHECK_EQ(r.Open(), UAC_ERR_SET_INTERFACE);
+        CHECK_EQ(uac_last_open_attempts(), 3);
+        CHECK((SleepsOf(r.k.Events()) == std::vector<int>{50000, 5000, 10000}));  // no wait after the last
+    }
+    {
+        uac_stream_config c = FsPcm44();
+        c.set_interface_attempts = 9;  // no upper cap: nine attempts, eight waits
+        Rig r(c, 4);
+        r.k.setinterface_script = AfterBounce({EBUSY, EBUSY, EBUSY, EBUSY, EBUSY, EBUSY, EBUSY, EBUSY, EBUSY, 0});
+        CHECK_EQ(r.Open(), UAC_ERR_SET_INTERFACE);
+        CHECK_EQ(Count(r.k.Events(), 'S'), 10);
+        CHECK_EQ(uac_last_open_attempts(), 9);
+        CHECK((SleepsOf(r.k.Events()) ==
+               std::vector<int>{50000, 5000, 10000, 20000, 40000, 40000, 40000, 40000, 40000}));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The write-side DoP marker, the idle pattern and the silence byte
+// ---------------------------------------------------------------------------------------------------------
+
+namespace {
+std::vector<uint8_t> RawBytes(size_t first, size_t n) {
+    std::vector<uint8_t> v(n);
+    for (size_t i = 0; i < n; i++) v[i] = FifoSource::PatternByte(first + i);
+    return v;
+}
+}  // namespace
+
+TEST(Pack_TheMarkerAlternatesAcrossWrites_AndEachWriteReversesOnItsOwn) {
+    const uac_stream_config cfg = HsDop(UAC_DOMAIN_DOP_MSB);
+    Rig r(cfg, 6);
+    CHECK_EQ(r.Open(), UAC_OK);
+    std::vector<uint8_t> a(5 * 6), b(4 * 6);
+    const auto raw_a = RawBytes(0, 5 * 4);
+    const auto raw_b = RawBytes(5 * 4, 4 * 4);
+    CHECK_EQ(uac_stream_pack_dop(r.s, raw_a.data(), 5, 0, a.data()), 30);
+    CHECK_EQ(uac_stream_pack_dop(r.s, raw_b.data(), 4, 1, b.data()), 24);
+    CHECK(a == WantDop(0, 5, false, true));    // five frames, from 0x05
+    CHECK(b == WantDop(20, 4, true, false));   // the next write continues on 0xFA, and reverses its bytes alone
+    for (size_t f = 0; f < 4; f++) CHECK_EQ(static_cast<int>(b[f * 6 + 2]), (f % 2 == 0) ? 0xFA : 0x05);
+}
+
+TEST(Pack_ASetMarkerAppliesToTheNextFrameOnly_AndAdvancesByTheFramesPacked) {
+    Rig r(HsDop(UAC_DOMAIN_DOP_LSB), 6);
+    CHECK_EQ(r.Open(), UAC_OK);
+    const auto raw = RawBytes(0, 3 * 4);
+    std::vector<uint8_t> out(3 * 6);
+    CHECK_EQ(uac_stream_pack_dop(r.s, raw.data(), 3, 1, out.data()), 18);
+    CHECK_EQ(static_cast<int>(out[2]), 0x05);
+    CHECK_EQ(uac_stream_set_dop_marker(r.s, 0), UAC_OK);  // odd: the next frame carries 0xFA
+    CHECK_EQ(uac_stream_pack_dop(r.s, raw.data(), 1, 1, out.data()), 6);
+    CHECK_EQ(static_cast<int>(out[2]), 0xFA);
+    CHECK_EQ(static_cast<int>(out[5]), 0xFA);
+    CHECK_EQ(uac_stream_pack_dop(r.s, raw.data(), 1, 1, out.data()), 6);
+    CHECK_EQ(static_cast<int>(out[2]), 0x05);  // advanced by exactly the one frame
+    CHECK_EQ(uac_stream_set_dop_marker(r.s, 1), UAC_OK);
+    CHECK_EQ(uac_stream_pack_dop(r.s, raw.data(), 1, 1, out.data()), 6);
+    CHECK_EQ(static_cast<int>(out[2]), 0x05);
+    uac_stream_close(r.s);
+    CHECK_EQ(uac_stream_set_dop_marker(r.s, 1), UAC_ERR_STATE);
+}
+
+TEST(Pack_RefusesWhatItCannotPack) {
+    Rig dop(HsDop(UAC_DOMAIN_DOP_MSB), 6);
+    CHECK_EQ(dop.Open(), UAC_OK);
+    const auto raw = RawBytes(0, 8);
+    std::vector<uint8_t> out(12);
+    CHECK_EQ(uac_stream_pack_dop(nullptr, raw.data(), 1, 0, out.data()), -1);
+    CHECK_EQ(uac_stream_pack_dop(dop.s, nullptr, 1, 0, out.data()), -1);
+    CHECK_EQ(uac_stream_pack_dop(dop.s, raw.data(), 1, 0, nullptr), -1);
+    CHECK_EQ(uac_stream_pack_dop(dop.s, raw.data(), -1, 0, out.data()), -1);
+    Rig pcm(FsPcm44(), 4);
+    CHECK_EQ(pcm.Open(), UAC_OK);
+    CHECK_EQ(uac_stream_pack_dop(pcm.s, raw.data(), 1, 0, out.data()), -1);  // not a DoP domain
+    CHECK_EQ(uac_stream_set_dop_marker(pcm.s, 1), UAC_OK);                  // settable anywhere, used only in DoP
+    uac_stream_close(dop.s);
+}
+
+namespace {
+// A one-channel high-speed DoP stream at 176 kHz: 22 frames a packet, so an idle URB is 176 frames and leaves the
+// idle pattern's frame parity where it was. Plays the audio out, pauses, and returns the first idle bytes of the
+// pause. `pattern` empty: the stream's own.
+std::vector<uint8_t> FirstIdleAfterPause(const std::vector<uint8_t>& pattern, bool odd_audio, int silence_byte = -1) {
+    const uac_stream_config c = DopCfg(UAC_DOMAIN_DOP_MSB, 1, 176000, true);
+    Rig r(c, 3);
+    CHECK_EQ(r.Open(), UAC_OK);
+    if (silence_byte >= 0) CHECK_EQ(uac_stream_set_silence_byte(r.s, silence_byte), UAC_OK);
+    if (!pattern.empty()) {
+        CHECK_EQ(uac_stream_set_silence_pattern(r.s, pattern.data(), static_cast<int>(pattern.size())), UAC_OK);
+    }
+    r.FeedDop(GateFrames(c) + (odd_audio ? 1 : 0), false);
+    CHECK_EQ(uac_stream_start(r.s), UAC_OK);
+    int completed = 0;
+    CHECK(r.PumpUntilIdleCount(1, &completed));
+    r.k.WaitQuiescentOutAttempts();
+    const size_t k_urbs = r.k.OutUrbs().size();
+    CHECK_EQ(PauseAll(r), UAC_OK);
+    CHECK(r.k.WaitOutSubmits(static_cast<int>(k_urbs) + 1, 3000));
+    const auto urbs = r.k.OutUrbs();
+    std::vector<uint8_t> first;
+    if (urbs.size() > k_urbs) first.assign(urbs[k_urbs].data.begin(), urbs[k_urbs].data.begin() + 6);
+    return first;
+}
+}  // namespace
+
+TEST(Realign_TheIdlePatternRealignsOnlyOnAnOddMarkerAndAPatternOfTwoFramesOrMore) {
+    const std::vector<uint8_t> two_frames{0x11, 0x22, 0x05, 0x33, 0x44, 0xFA};  // 2 * 3 bytes: realignable
+    const std::vector<uint8_t> one_frame{0x11, 0x22, 0x05};                     // shorter than two frames
+    const std::vector<uint8_t> from_start{0x11, 0x22, 0x05, 0x33, 0x44, 0xFA};
+    const std::vector<uint8_t> from_second{0x33, 0x44, 0xFA, 0x11, 0x22, 0x05};
+    const std::vector<uint8_t> tiled_one{0x11, 0x22, 0x05, 0x11, 0x22, 0x05};
+    CHECK(FirstIdleAfterPause(two_frames, false) == from_start);   // even marker: from the pattern's start
+    CHECK(FirstIdleAfterPause(two_frames, true) == from_second);   // odd marker: from its second frame
+    CHECK(FirstIdleAfterPause(one_frame, false) == tiled_one);
+    CHECK(FirstIdleAfterPause(one_frame, true) == tiled_one);      // too short to realign: never moved
+}
+
+TEST(Silence_TheByteLeavesThePatternAlone_AnEmptyPatternHandsIdleBackToTheByte) {
+    // The byte setter does not touch the pattern or its position: the DoP stream's own idle pattern stays.
+    const std::vector<uint8_t> idle = FirstIdleAfterPause({}, false, 0x7E);
+    CHECK_EQ(idle.size(), static_cast<size_t>(6));
+    if (idle.size() == 6) {
+        CHECK_EQ(static_cast<int>(idle[2]), 0x05);
+        CHECK_EQ(static_cast<int>(idle[5]), 0xFA);
+        CHECK(idle[0] != 0x7E && idle[3] != 0x7E);
+    }
+    // An empty pattern is accepted, and idle fill repeats the byte.
+    const uac_stream_config c = DopCfg(UAC_DOMAIN_DOP_MSB, 1, 176000, true);
+    Rig r(c, 3);
+    CHECK_EQ(r.Open(), UAC_OK);
+    CHECK_EQ(uac_stream_set_silence_byte(r.s, 0x7E), UAC_OK);
+    CHECK_EQ(uac_stream_set_silence_pattern(r.s, nullptr, 0), UAC_OK);
+    CHECK_EQ(uac_stream_set_silence_pattern(r.s, nullptr, 3), UAC_ERR_CONFIG);
+    const uint8_t some[3] = {1, 2, 3};
+    CHECK_EQ(uac_stream_set_silence_pattern(r.s, some, -1), UAC_ERR_CONFIG);
+    r.FeedDop(GateFrames(c), false);
+    CHECK_EQ(uac_stream_start(r.s), UAC_OK);
+    int completed = 0;
+    CHECK(r.PumpUntilIdleCount(1, &completed));
+    const auto urbs = r.k.OutUrbs();
+    CHECK(!urbs.empty());
+    const auto& last = urbs.back().data;
+    bool all_byte = !last.empty();
+    for (uint8_t b : last) all_byte = all_byte && b == 0x7E;
+    CHECK(all_byte);
+    r.k.wedged = false;
+    uac_stream_close(r.s);
+    CHECK_EQ(uac_stream_set_silence_byte(r.s, 1), UAC_ERR_STATE);
+    CHECK_EQ(uac_stream_set_silence_pattern(r.s, some, 3), UAC_ERR_STATE);
+}
+
+TEST(Realign_ItFollowsTheMarkerTheProducerWrote_NotTheOneOnTheWire) {
+    // The frames the producer wrote after the worker paused have not been pulled: the wire is on an even marker,
+    // the write side on an odd one, and the pause realigns to the write side.
+    for (int written_after : {0, 3}) {
+        const uac_stream_config c = DopCfg(UAC_DOMAIN_DOP_MSB, 1, 176000, true);
+        Rig r(c, 3);
+        CHECK_EQ(r.Open(), UAC_OK);
+        r.FeedDop(GateFrames(c), false);  // an even count
+        CHECK_EQ(uac_stream_start(r.s), UAC_OK);
+        int completed = 0;
+        CHECK(r.PumpUntilIdleCount(1, &completed));
+        r.k.WaitQuiescentOutAttempts();
+        CHECK_EQ(PauseAll(r), UAC_OK);
+        r.k.WaitQuiescentOutAttempts();
+        const size_t k_urbs = r.k.OutUrbs().size();
+        if (written_after > 0) r.FeedDop(written_after, false);  // paused: held in the source, not pulled
+        CHECK_EQ(PauseAll(r), UAC_OK);
+        CHECK(r.k.WaitOutSubmits(static_cast<int>(k_urbs) + 1, 3000));
+        const auto urbs = r.k.OutUrbs();
+        CHECK(urbs.size() > k_urbs);
+        if (urbs.size() > k_urbs) CHECK_EQ(static_cast<int>(urbs[k_urbs].data[2]), written_after > 0 ? 0xFA : 0x05);
+        CHECK_EQ(r.src.Frames(), written_after);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The readouts of what is queued
+// ---------------------------------------------------------------------------------------------------------
+
+namespace {
+template <typename Pred>
+bool PollFor(Pred pred, int timeout_ms = 3000) {
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(timeout_ms)) {
+        if (pred()) return true;
+        std::this_thread::yield();
+    }
+    return false;
+}
+
+uac_stream_config PlainHs48() {
+    uac_stream_config c = HsAsync48();
+    c.sync = UAC_SYNC_ADAPTIVE;
+    c.feedback_endpoint_address = 0;
+    c.feedback_max_packet_bytes = 0;
+    c.feedback_size_hint = 0;
+    return c;
+}
+}  // namespace
+
+TEST(Readouts_SourceBytesAreStampedAtSubmitAndCountedAtReap) {
+    Rig r(PlainHs48(), 8);
+    CHECK_EQ(r.Open(), UAC_OK);
+    CHECK_EQ(uac_stream_pipeline_bytes(r.s), static_cast<int64_t>(0));
+    CHECK_EQ(uac_stream_inflight_source_bytes(r.s), static_cast<int64_t>(0));
+    CHECK_EQ(uac_stream_inflight_urbs(r.s), 0);
+    CHECK_EQ(uac_stream_completed_source_bytes(r.s), static_cast<int64_t>(0));
+    r.src.Feed(GateFrames(r.cfg) + 6 * 8 * 40);
+    CHECK_EQ(uac_stream_start(r.s), UAC_OK);
+    CHECK(r.k.WaitOutSubmits(1, 3000));
+    // One URB of 8 packets of 6 frames: 384 bytes, queued, its source bytes known from the submit on.
+    CHECK(PollFor([&] { return uac_stream_inflight_urbs(r.s) == 1; }));
+    CHECK_EQ(uac_stream_inflight_source_bytes(r.s), static_cast<int64_t>(384));
+    CHECK_EQ(uac_stream_pipeline_bytes(r.s), static_cast<int64_t>(384));
+    CHECK_EQ(uac_stream_completed_source_bytes(r.s), static_cast<int64_t>(0));
+    for (int k = 1; k <= 5; k++) {
+        CHECK_EQ(r.k.CompleteOut(1), 1);
+        CHECK(r.k.WaitOutSubmits(k + 1, 3000));
+        CHECK(PollFor([&] { return uac_stream_completed_source_bytes(r.s) == 384 * k; }));
+        CHECK(PollFor([&] { return uac_stream_inflight_urbs(r.s) == 1; }));
+        CHECK_EQ(uac_stream_inflight_source_bytes(r.s), static_cast<int64_t>(384));
+    }
+    CHECK_EQ(uac_stream_completed_source_bytes(nullptr), static_cast<int64_t>(0));
+    CHECK_EQ(uac_stream_pipeline_bytes(nullptr), static_cast<int64_t>(0));
+    CHECK_EQ(uac_stream_inflight_urbs(nullptr), 0);
+}
+
+TEST(Readouts_IdleUrbsAreQueuedButCarryNoSourceBytes_AndThePipelineIsZeroWhileTheDrainIsPaused) {
+    Rig r(PlainHs48(), 8);
+    CHECK_EQ(r.Open(), UAC_OK);
+    r.src.Feed(GateFrames(r.cfg));
+    CHECK_EQ(uac_stream_start(r.s), UAC_OK);
+    // Play the audio out until the source is dry and the worker sends idle.
+    int completed = 0;
+    CHECK(r.PumpUntilIdleCount(1, &completed));
+    const int64_t done = uac_stream_completed_source_bytes(r.s);
+    CHECK(done > 0);
+    CHECK(uac_stream_inflight_urbs(r.s) >= 1);  // idle URBs count as queued
+    CHECK_EQ(uac_stream_inflight_source_bytes(r.s), static_cast<int64_t>(0));  // a slot reused from audio carries none
+    CHECK(uac_stream_pipeline_bytes(r.s) > 0);   // but its bytes are in the pipe
+    for (int i = 0; i < 4; i++) {                // idle reaps add nothing to the completed source bytes
+        const int n = r.k.OutSubmitCount();
+        r.k.CompleteOut(1);
+        CHECK(r.k.WaitOutSubmits(n + 1, 3000));
+    }
+    CHECK_EQ(uac_stream_completed_source_bytes(r.s), done);
+    // Drain-paused: the pipeline reads zero though idle URBs are queued.
+    CHECK_EQ(PauseAll(r), UAC_OK);
+    CHECK(PollFor([&] { return uac_stream_inflight_urbs(r.s) >= 1; }));
+    CHECK_EQ(uac_stream_pipeline_bytes(r.s), static_cast<int64_t>(0));
+    CHECK_EQ(uac_stream_inflight_source_bytes(r.s), static_cast<int64_t>(0));
+    // Resumed with audio again: a reused slot reads the new audio's bytes, not a stale value.
+    r.src.Feed(2000);
+    CHECK_EQ(ResumeAll(r), UAC_OK);
+    bool audio = false;
+    for (int i = 0; i < 40 && !audio; i++) {
+        const int n = r.k.OutSubmitCount();
+        r.k.CompleteOut(1);
+        r.k.WaitOutSubmits(n + 1, 3000);
+        audio = PollFor([&] { return uac_stream_inflight_source_bytes(r.s) == 384; }, 20);
+    }
+    CHECK(audio);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The tail
+// ---------------------------------------------------------------------------------------------------------
+
+TEST(Tail_ARequestIsCompleteAfterTenMillisecondsOfIdleReaps_AndANewRequestStartsOver) {
+    Rig r(PlainHs48(), 8);
+    CHECK_EQ(r.Open(), UAC_OK);
+    CHECK_EQ(uac_stream_tail_complete(r.s), 0);
+    r.src.Feed(GateFrames(r.cfg));
+    CHECK_EQ(uac_stream_start(r.s), UAC_OK);
+    int completed = 0;
+    CHECK(r.PumpUntilIdleCount(1, &completed));  // idle now; one idle URB left pending
+    CHECK_EQ(uac_stream_tail_complete(r.s), 0);
+    CHECK_EQ(uac_stream_request_tail(r.s), UAC_OK);
+    CHECK_EQ(uac_stream_tail_complete(r.s), 0);
+    // The idle packets are 6 frames each; 10 ms at 48 kHz is 480 frames, so the 80th idle reap completes it.
+    long long frames = 0;
+    bool done = false;
+    for (int i = 0; i < 200 && !done; i++) {
+        const auto urbs = r.k.OutUrbs();
+        const size_t idx = static_cast<size_t>(completed);
+        long long this_frames = 0;
+        if (idx < urbs.size()) for (int len : urbs[idx].packet_lengths) this_frames += len / 8;
+        const int n = r.k.OutSubmitCount();
+        r.k.CompleteOut(1);
+        completed++;
+        CHECK(r.k.WaitOutSubmits(n + 1, 3000));
+        frames += this_frames;
+        const int tail = uac_stream_tail_complete(r.s);
+        if (frames < 480) CHECK_EQ(tail, 0);
+        else {
+            CHECK_EQ(tail, 1);
+            done = true;
+        }
+    }
+    CHECK(done);
+    CHECK(frames >= 480 && frames < 480 + 48);
+    // Idle reaps after completion go on counting nothing: it stays complete.
+    for (int i = 0; i < 300; i++) {
+        const int n = r.k.OutSubmitCount();
+        r.k.CompleteOut(1);
+        completed++;
+        CHECK(r.k.WaitOutSubmits(n + 1, 3000));
+    }
+    CHECK_EQ(uac_stream_tail_complete(r.s), 1);
+    CHECK_EQ(uac_stream_request_tail(r.s), UAC_OK);  // a second request starts it over
+    CHECK_EQ(uac_stream_tail_complete(r.s), 0);
+    uac_stream_close(r.s);
+    CHECK_EQ(uac_stream_request_tail(r.s), UAC_ERR_STATE);
+    CHECK_EQ(uac_stream_request_tail(nullptr), UAC_ERR_STATE);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The pause state and the drain pause
+// ---------------------------------------------------------------------------------------------------------
+
+TEST(PauseState_TheDrainPauseAloneCountsUnderrun_TheStateMakesItPauseSilence) {
+    Rig r(FsPcm44(), 4);
+    CHECK_EQ(r.Open(), UAC_OK);
+    r.src.Feed(GateFrames(r.cfg));
+    CHECK_EQ(uac_stream_start(r.s), UAC_OK);
+    CHECK(r.k.WaitOutSubmits(1, 3000));
+    auto step = [&]() {
+        const int n = r.k.OutSubmitCount();
+        r.k.CompleteOut(1000);
+        return r.k.WaitOutSubmits(n + 1, 3000);
+    };
+    CHECK_EQ(uac_stream_pause(r.s), UAC_OK);  // no state set
+    for (int i = 0; i < 6; i++) CHECK(step());
+    Cnt c = r.Counters();
+    CHECK_EQ(c.pause_silence_frames, static_cast<int64_t>(0));
+    CHECK(c.underrun_silence_frames > 0);
+    CHECK_EQ(uac_stream_set_pause_state(r.s, 1), UAC_OK);
+    const int64_t underrun = r.Counters().underrun_silence_frames;
+    for (int i = 0; i < 6; i++) CHECK(step());
+    c = r.Counters();
+    CHECK(c.pause_silence_frames > 0);
+    CHECK(c.underrun_silence_frames <= underrun + 2 * 45);  // at most the URB in build when the state was set
+    CHECK_EQ(uac_stream_set_pause_state(r.s, 0), UAC_OK);
+    const int64_t paused = r.Counters().pause_silence_frames;
+    for (int i = 0; i < 6; i++) CHECK(step());
+    CHECK(r.Counters().pause_silence_frames <= paused + 2 * 45);
+    CHECK(r.Counters().underrun_silence_frames > underrun + 2 * 45);
+    uac_stream_close(r.s);
+    CHECK_EQ(uac_stream_set_pause_state(r.s, 1), UAC_ERR_STATE);
+    CHECK_EQ(uac_stream_set_pause_state(nullptr, 1), UAC_ERR_STATE);
+}
+
+TEST(PauseState_TheStateAloneDoesNotPauseAnything) {
+    Rig r(FsPcm44(), 4);
+    CHECK_EQ(r.Open(), UAC_OK);
+    r.src.Feed(40000);
+    CHECK_EQ(uac_stream_set_pause_state(r.s, 1), UAC_OK);
+    CHECK_EQ(uac_stream_start(r.s), UAC_OK);
+    CHECK(r.k.WaitOutSubmits(1, 3000));
+    CHECK(r.src.Pulled() > 0);  // the worker still pulls audio
+    CHECK_EQ(r.Counters().pause_silence_frames, static_cast<int64_t>(0));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// A start the worker could not be spawned for, with an explicit feedback endpoint
+// ---------------------------------------------------------------------------------------------------------
+
+TEST(Start_ARefusedWorkerDiscardsEverySubmittedFeedbackSlot_AndTheStreamIsClosed) {
+    Rig r(HsAsync48(), 8);
+    CHECK_EQ(r.Open(), UAC_OK);
+    r.src.Feed(20000);
+    r.k.thread_start_fail_errno = EAGAIN;
+    CHECK_EQ(uac_stream_start(r.s), UAC_ERR_THREAD);
+    CHECK_EQ(r.k.DiscardsOfEndpoint(0x81), 4);
+    const auto ev = r.k.Events();
+    CHECK(ev.size() >= 2);
+    if (ev.size() >= 2) {
+        CHECK(ev[ev.size() - 2].kind == 'S' && ev[ev.size() - 2].a == 1 && ev[ev.size() - 2].b == 0);
+        CHECK(ev[ev.size() - 1].kind == 'C');
+    }
+    const size_t n = ev.size();
+    CHECK_EQ(uac_stream_start(r.s), UAC_ERR_STATE);
+    uac_stream_close(r.s);
+    CHECK_EQ(r.k.Events().size(), n);
+    CHECK_EQ(r.k.OutSubmitCount(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The seek flag, a closed stream's pack, and the exact full-speed following
+// ---------------------------------------------------------------------------------------------------------
+
+namespace {
+struct SlowFlushCtx {
+    FifoSource* src = nullptr;
+};
+// The caller's flush callback takes its time before it empties the source; the worker is held off meanwhile.
+void SlowFlushThunk(void* u) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    static_cast<SlowFlushCtx*>(u)->src->Clear();
+}
+}  // namespace
+
+TEST(Seek_TheSeekFlagIsStillSetWhenTheFlushHasRun_ThoughTheSourceWasFullWhenItWasAsked) {
+    Rig r(FsPcm44(), 4);
+    CHECK_EQ(r.Open(), UAC_OK);
+    r.src.Feed(40000);  // far above the low water: a worker iteration that saw the flag would clear it
+    CHECK_EQ(uac_stream_start(r.s), UAC_OK);
+    CHECK(r.k.WaitOutSubmits(1, 3000));
+    SlowFlushCtx ctx{&r.src};
+    CHECK_EQ(uac_stream_flush(r.s, SlowFlushThunk, &ctx), UAC_OK);
+    CHECK_EQ(r.src.Frames(), 0);
+    for (int i = 0; i < 6; i++) {
+        const int n = r.k.OutSubmitCount();
+        r.k.CompleteOut(1000);
+        CHECK(r.k.WaitOutSubmits(n + 1, 3000));
+    }
+    const Cnt c = r.Counters();
+    CHECK(c.seek_silence_frames > 0);          // the silence after a seek, not a starvation
+    CHECK_EQ(c.underrun_silence_frames, static_cast<int64_t>(0));
+}
+
+TEST(Pack_ARefusedClosedStreamPacksNothing) {
+    Rig r(HsDop(UAC_DOMAIN_DOP_MSB), 6);
+    CHECK_EQ(r.Open(), UAC_OK);
+    const auto raw = RawBytes(0, 8);
+    std::vector<uint8_t> out(12, 0x77);
+    CHECK_EQ(uac_stream_pack_dop(r.s, raw.data(), 2, 0, out.data()), 12);
+    uac_stream_close(r.s);
+    std::fill(out.begin(), out.end(), static_cast<uint8_t>(0x77));
+    CHECK_EQ(uac_stream_pack_dop(r.s, raw.data(), 2, 0, out.data()), -1);
+    for (uint8_t b : out) CHECK_EQ(static_cast<int>(b), 0x77);  // nothing was written
+}
+
+namespace {
+// Full speed, 48 kHz, S16 stereo, asynchronous, capture packets of 4-byte frames: 48 frames a packet.
+uac_stream_config AnsFs48() {
+    uac_stream_config c = AnsFs44();
+    c.sample_rate_hz = 48000;
+    c.bytes_per_interval = 200;
+    return c;
+}
+}  // namespace
+
+TEST(Answering_FullSpeedTrustChainIsExactForADeviceAt48062Point5) {
+    Rig r(AnsFs48(), 4);
+    MapEndpoints(r);
+    CHECK_EQ(r.Open(), UAC_OK);
+    StartRunning(r);
+    Device d{48062.5, 1000};  // 769 frames in every window of 16 packets
+    CHECK(DeliverWindows(r, d, 63));
+    Cnt c = r.Counters();
+    CHECK_EQ(c.feedback_convergence, static_cast<int64_t>(63));
+    CHECK_EQ(c.feedback_trusted, static_cast<int64_t>(0));
+    CHECK_EQ(c.feedback_anomalies, static_cast<int64_t>(0));
+    CHECK(DeliverWindows(r, d, 1));
+    c = r.Counters();
+    CHECK_EQ(c.feedback_trusted, static_cast<int64_t>(1));
+    CHECK_EQ(c.feedback_reaped, static_cast<int64_t>(64));
+    const double expected = SmoothedAfterN(48000.0, 48062.5, 64);
+    // The counter holds the smoothed rate times 65536, truncated: within one count of the exact figure.
+    CHECK(std::fabs(static_cast<double>(c.feedback_rate_q16) - expected * 65536.0) <= 1.0);
+    const size_t first = r.k.OutUrbs().size() + 4;
+    PlayOut(r, 420);
+    const std::vector<int> lens = LengthsFromUrb(r, first);
+    int whole = 0, longer = 0;
+    for (int len : lens) {
+        if (len == 192 || len == 196) whole++;
+        if (len == 196) longer++;
+    }
+    CHECK(whole >= 800);
+    CHECK(whole > 0 && std::fabs(static_cast<double>(longer) / whole - (expected / 1000.0 - 48.0)) <= 0.04);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// OUT URBs a closed stream left with the kernel (these last: the retained list is shared by every stream)
+// ---------------------------------------------------------------------------------------------------------
+
+namespace {
+// 8 kHz mono, one byte a frame, 8000 packets a second: an URB is 8 bytes, so a 100 ms queue holds about 100 of
+// them and the queue-depth limit (40 at least) binds before the in-flight byte cap does on a shallow stream.
+uac_stream_config TinyFs(int inflight_ms) {
+    uac_stream_config c = HsAsync48();
+    c.sync = UAC_SYNC_ADAPTIVE;
+    c.feedback_endpoint_address = 0;
+    c.feedback_max_packet_bytes = 0;
+    c.feedback_size_hint = 0;
+    c.packet_rate_hz = 8000;
+    c.bytes_per_interval = 16;
+    c.sample_rate_hz = 8000;
+    c.channels = 1;
+    c.subslot_bytes = 1;
+    c.frame_bytes = 1;
+    c.max_inflight_ms = inflight_ms;
+    return c;
+}
+}  // namespace
+
+TEST(Retained_ALaterStreamReapsAndFreesThem_AndTheyCountTowardItsQueueDepth) {
+    Rig a(TinyFs(100), 1);
+    CHECK_EQ(a.Open(), UAC_OK);
+    a.src.Feed(40000);
+    CHECK_EQ(uac_stream_start(a.s), UAC_OK);
+    CHECK(a.k.WaitOutSubmits(60, 5000));
+    a.k.WaitQuiescentOutAttempts();  // the queue is full
+    const int queued = a.k.OutSubmitCount();
+    CHECK(queued >= 50);
+    a.k.wedged = true;
+    uac_stream_close(a.s);  // the kernel never returns the URBs: all of them are retained
+    CHECK_EQ(a.k.PendingOut(), queued);
+
+    // A later stream on the same kernel and descriptor, with a shallow queue: the retained URBs fill it, so it
+    // submits nothing though its own in-flight audio is far below its cap.
+    Rig b(TinyFs(1), 1);
+    b.ops = a.ops;
+    b.src.Feed(40000);
+    CHECK_EQ(b.Open(), UAC_OK);
+    CHECK_EQ(uac_stream_start(b.s), UAC_OK);
+    CHECK(b.WaitCounter(&Cnt::backpressure_events, 1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_EQ(a.k.OutSubmitCount(), queued);
+
+    // The kernel returns them: b reaps each, recognises it and frees it, and its queue opens.
+    a.k.ReleaseWedge();
+    CHECK(a.k.WaitOutSubmits(queued + 1, 3000));
+    CHECK_EQ(b.Counters().feedback_anomalies, static_cast<int64_t>(0));  // no completion was unknown
+    CHECK_EQ(uac_stream_stop(b.s), UAC_OK);
+    // The later stream reaped what the earlier one queued, so its readouts carry that skew: the URBs and bytes it
+    // never queued read negative, and the source bytes it never sent read as completed. b's own URBs came and went.
+    const int64_t b_pulled = b.src.Pulled();
+    CHECK_EQ(uac_stream_inflight_urbs(b.s), -queued);
+    CHECK_EQ(uac_stream_pipeline_bytes(b.s), static_cast<int64_t>(-queued) * 8);
+    CHECK_EQ(uac_stream_inflight_source_bytes(b.s), static_cast<int64_t>(-queued) * 8);
+    CHECK_EQ(uac_stream_completed_source_bytes(b.s), static_cast<int64_t>(queued) * 8 + b_pulled);
+    uac_stream_close(b.s);
+    CHECK_EQ(a.k.PendingOut(), 0);
+    CHECK_EQ(a.k.UnreapedCompleted(), 0);
+}
+
+namespace {
+// Closes a stream on a wedged kernel so that its queued URBs stay retained, and returns how many.
+int RetainByWedgedClose(Rig& a) {
+    CHECK_EQ(a.Open(), UAC_OK);
+    a.src.Feed(40000);
+    CHECK_EQ(uac_stream_start(a.s), UAC_OK);
+    CHECK(a.k.WaitOutSubmits(60, 5000));
+    a.k.WaitQuiescentOutAttempts();
+    const int queued = a.k.OutSubmitCount();
+    a.k.wedged = true;
+    uac_stream_close(a.s);
+    CHECK_EQ(a.k.PendingOut(), queued);
+    return queued;
+}
+}  // namespace
+
+TEST(Retained_PauseFlushAndStopReportDrainWhileARetainedUrbStaysWithTheKernel) {
+    for (int which = 0; which < 3; which++) {
+        Rig a(TinyFs(100), 1);
+        RetainByWedgedClose(a);
+        Rig b(TinyFs(1), 1);
+        b.ops = a.ops;
+        b.src.Feed(500);
+        CHECK_EQ(b.Open(), UAC_OK);
+        CHECK_EQ(uac_stream_start(b.s), UAC_OK);
+        // The kernel still holds the earlier stream's URBs: the later stream's own queue is empty, yet nothing it
+        // can wait for completes, so each drain gives up.
+        uac_status st = UAC_OK;
+        if (which == 0) st = uac_stream_pause(b.s);
+        if (which == 1) st = uac_stream_flush(b.s, nullptr, nullptr);
+        if (which == 2) st = uac_stream_stop(b.s);
+        CHECK_EQ(st, UAC_ERR_DRAIN);
+        CHECK(b.Counters().drain_timeouts >= 1);
+        a.k.ReleaseWedge();
+        uac_stream_close(b.s);
+        CHECK_EQ(a.k.PendingOut(), 0);
+        CHECK_EQ(a.k.UnreapedCompleted(), 0);
+    }
+}
+
+TEST(Retained_TheDrainsAndTheCancelOfALaterStreamWaitForThemToo) {
+    Rig a(TinyFs(100), 1);
+    CHECK_EQ(a.Open(), UAC_OK);
+    a.src.Feed(40000);
+    CHECK_EQ(uac_stream_start(a.s), UAC_OK);
+    CHECK(a.k.WaitOutSubmits(60, 5000));
+    a.k.WaitQuiescentOutAttempts();
+    a.k.wedged = true;
+    uac_stream_close(a.s);
+    CHECK(a.k.PendingOut() >= 50);
+    a.k.wedged = false;  // the kernel plays out again, but what it holds stays pending until it is asked
+    Rig b(TinyFs(1), 1);
+    b.ops = a.ops;
+    b.src.Feed(40000);
+    CHECK_EQ(b.Open(), UAC_OK);
+    CHECK_EQ(uac_stream_start(b.s), UAC_OK);
+    CHECK_EQ(uac_stream_stop(b.s), UAC_OK);  // the drain waits for the retained URBs and reaps them
+    CHECK_EQ(a.k.PendingOut(), 0);
+    uac_stream_close(b.s);
+    CHECK_EQ(a.k.UnreapedCompleted(), 0);
 }

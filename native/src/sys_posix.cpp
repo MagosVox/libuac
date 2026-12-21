@@ -48,7 +48,8 @@ int PosixSetPriority(void*, int tid, int nice) {
     return r < 0 ? NegErrno() : 0;
 }
 
-const uac_sys_ops kPosixOps = {PosixIoctl, PosixDup, PosixClose, nullptr, PosixThreadId, PosixSetPriority, nullptr};
+const uac_sys_ops kPosixOps = {PosixIoctl, PosixDup, PosixClose, nullptr, PosixThreadId, PosixSetPriority, nullptr,
+                               nullptr, nullptr};
 
 }  // namespace
 

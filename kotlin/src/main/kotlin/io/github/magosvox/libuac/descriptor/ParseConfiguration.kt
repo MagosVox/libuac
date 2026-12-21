@@ -108,6 +108,26 @@ private class AltBuilder(val interfaceNumber: Int, val altSetting: Int, val vers
     var synchAddress: Int? = null
 }
 
+private class ScopeAltBuilder(val interfaceNumber: Int, val altSetting: Int) {
+    val endpoints = mutableListOf<Endpoint>()
+    var channels = 0
+    var subslotBytes = 0
+}
+
+private class ScopeBuilder {
+    val functionRanges = mutableListOf<IntRange>()
+    val controlInterfaces = LinkedHashSet<Int>()
+    val alts = LinkedHashMap<Pair<Int, Int>, ScopeAltBuilder>()
+
+    fun build(): ConfigurationScope = ConfigurationScope(
+        functionRanges = functionRanges.toList(),
+        controlInterfaces = controlInterfaces.toSet(),
+        streamingAlts = alts.values.map {
+            ScopeAlt(it.interfaceNumber, it.altSetting, it.endpoints.toList(), it.channels, it.subslotBytes)
+        },
+    )
+}
+
 private class ConfigurationParser(private val raw: ByteArray, private val logger: UacLogger) {
     private val function = FunctionBuilder()
     private var controlParsed = false
@@ -122,6 +142,12 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
     private var interfaceSubclass = -1
     private var controlFunction: FunctionBuilder? = null
     private var alt: AltBuilder? = null
+
+    /** One builder per configuration descriptor; the first is made on demand when none was met. */
+    private val scopes = mutableListOf<ScopeBuilder>()
+    private var altNumber = -1
+
+    private fun scope(): ScopeBuilder = scopes.lastOrNull() ?: ScopeBuilder().also { scopes.add(it) }
 
     fun parse(): UacConfiguration {
         var offset = 0
@@ -138,9 +164,14 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
             val length = raw.u8(offset)
             if (length < 2 || offset + length > raw.size) break
             when (raw.u8(offset + 1)) {
+                DT_CONFIGURATION -> scopes.add(ScopeBuilder())
+                DT_INTERFACE_ASSOCIATION -> onAssociation(offset, length)
                 DT_INTERFACE -> onInterface(offset, length)
                 DT_CS_INTERFACE -> onClassInterface(offset, length)
-                DT_ENDPOINT -> onEndpoint(offset, length)
+                DT_ENDPOINT -> {
+                    onScopeEndpoint(offset, length)
+                    onEndpoint(offset, length)
+                }
                 DT_CS_ENDPOINT -> onClassEndpoint(offset, length)
             }
             offset += length
@@ -150,15 +181,61 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
 
     // ---- standard descriptors ----------------------------------------------------------------
 
+    private fun onAssociation(offset: Int, length: Int) {
+        if (length >= 8 && raw.u8(offset + 4) == CLASS_AUDIO) {
+            val first = raw.u8(offset + 2)
+            scope().functionRanges.add(first until first + raw.u8(offset + 3))
+        }
+    }
+
+    /** Isochronous endpoints of the AudioStreaming alt in force, for the configuration's scope. */
+    private fun onScopeEndpoint(offset: Int, length: Int) {
+        if (length < 7 || interfaceClass != CLASS_AUDIO || interfaceSubclass != SUBCLASS_STREAMING) return
+        if ((raw.u8(offset + 3) and 0x03) != Endpoint.TRANSFER_ISOCHRONOUS) return
+        scope().alts[interfaceNumber to altNumber]?.endpoints?.add(endpointAt(offset, length))
+    }
+
+    /** Frame fields of the alt in force, read for a UAC2 function only. */
+    private fun onScopeFrame(subtype: Int, offset: Int, length: Int) {
+        if (interfaceSubclass != SUBCLASS_STREAMING || function.version != UacVersion.UAC2) return
+        val builder = scope().alts[interfaceNumber to altNumber] ?: return
+        if (subtype == AS_GENERAL && length >= 16 && raw.u8(offset + 10) in 1..16) {
+            builder.channels = raw.u8(offset + 10)
+        } else if (subtype == AS_FORMAT_TYPE && length >= 6 && raw.u8(offset + 3) == 1 && raw.u8(offset + 4) in 1..8) {
+            builder.subslotBytes = raw.u8(offset + 4)
+        }
+    }
+
+    private fun endpointAt(offset: Int, length: Int): Endpoint {
+        val audioForm = length >= 9
+        return Endpoint(
+            address = raw.u8(offset + 2),
+            bLength = length,
+            bmAttributes = raw.u8(offset + 3),
+            wMaxPacketSizeRaw = raw.u16(offset + 4),
+            bInterval = raw.u8(offset + 6),
+            bRefresh = if (audioForm) raw.u8(offset + 7) else null,
+            bSynchAddress = if (audioForm) raw.u8(offset + 8) else null,
+            classSpecific = null,
+        )
+    }
+
     private fun onInterface(offset: Int, length: Int) {
         if (length < 9) return
         interfaceNumber = raw.u8(offset + 2)
         val altSetting = raw.u8(offset + 3)
         interfaceClass = raw.u8(offset + 5)
         interfaceSubclass = raw.u8(offset + 6)
+        altNumber = altSetting
         controlFunction = null
         alt = null
         if (interfaceClass != CLASS_AUDIO) return
+        when (interfaceSubclass) {
+            SUBCLASS_CONTROL -> scope().controlInterfaces.add(interfaceNumber)
+            SUBCLASS_STREAMING -> scope().alts.getOrPut(interfaceNumber to altSetting) {
+                ScopeAltBuilder(interfaceNumber, altSetting)
+            }
+        }
         when (interfaceSubclass) {
             SUBCLASS_CONTROL -> {
                 // The first AudioControl interface is the device's one function; its later alts
@@ -196,16 +273,7 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
             return
         }
         val audioForm = length >= 9
-        val endpoint = Endpoint(
-            address = raw.u8(offset + 2),
-            bLength = length,
-            bmAttributes = raw.u8(offset + 3),
-            wMaxPacketSizeRaw = raw.u16(offset + 4),
-            bInterval = raw.u8(offset + 6),
-            bRefresh = if (audioForm) raw.u8(offset + 7) else null,
-            bSynchAddress = if (audioForm) raw.u8(offset + 8) else null,
-            classSpecific = null,
-        )
+        val endpoint = endpointAt(offset, length)
         current.endpoints.add(endpoint)
         // A UAC1 asynchronous OUT data endpoint can name its feedback endpoint (UAC1 Table 4-20
         // bSynchAddress), once an AudioControl header has been read.
@@ -253,6 +321,7 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
     private fun onClassInterface(offset: Int, length: Int) {
         if (length < 3 || interfaceClass != CLASS_AUDIO) return
         val subtype = raw.u8(offset + 2)
+        onScopeFrame(subtype, offset, length)
         if (interfaceSubclass == SUBCLASS_CONTROL && subtype == AC_HEADER && length >= 5) lastHeaderBcd = raw.u16(offset + 3)
         when (interfaceSubclass) {
             SUBCLASS_CONTROL -> controlFunction?.let { onAudioControl(it, subtype, offset, length) }
@@ -541,7 +610,7 @@ private class ConfigurationParser(private val raw: ByteArray, private val logger
                 streams = function.streams.map { (number, alts) -> StreamInterface(number, alts.map(::finish)) },
             )
         }
-        return UacConfiguration(device, result)
+        return UacConfiguration(device, result, scopes.map { it.build() })
     }
 
     private fun finish(builder: AltBuilder): StreamAlt {

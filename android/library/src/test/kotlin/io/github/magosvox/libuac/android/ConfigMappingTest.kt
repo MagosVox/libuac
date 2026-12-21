@@ -9,6 +9,8 @@ package io.github.magosvox.libuac.android
 
 import io.github.magosvox.libuac.descriptor.SyncType
 import io.github.magosvox.libuac.geometry.UsbSpeed
+import io.github.magosvox.libuac.plan.AnsweringCondition
+import io.github.magosvox.libuac.plan.AnsweringWitness
 import io.github.magosvox.libuac.plan.PlannedFeedback
 import org.junit.Test
 import kotlin.test.assertEquals
@@ -26,10 +28,14 @@ class ConfigMappingTest {
                 "kFeedbackEndpointAddress", "kFeedbackMaxPacketBytes", "kFeedbackSizeHint", "kFeedbackDiscoveryPermitted",
                 "kSampleRateHz", "kChannels", "kSubslotBytes", "kFrameBytes",
                 "kDomain", "kMaxInflightMs",
+                "kPostSelectDelayMs", "kSetInterfaceAttempts", "kForceAlt0Bounce",
+                "kCaptureInterfaceNumber", "kCaptureAltSetting", "kCaptureEndpointAddress",
+                "kCaptureMaxPacketSize", "kCaptureBytesPerFrame", "kAnsweringPermitted",
             ),
             NativeSources.configFieldNames,
         )
         assertEquals(NativeSources.configFieldNames.size, ConfigMapping.FIELD_COUNT)
+        assertEquals(25, ConfigMapping.FIELD_COUNT)
     }
 
     @Test
@@ -56,6 +62,9 @@ class ConfigMappingTest {
         assertEquals(8, f[index("kFrameBytes")])
         assertEquals(NativeSources.enumerators.getValue("UAC_DOMAIN_DSD_LSB"), f[index("kDomain")])
         assertEquals(37, f[index("kMaxInflightMs")])
+        assertEquals(150, f[index("kPostSelectDelayMs")])
+        assertEquals(5, f[index("kSetInterfaceAttempts")])
+        assertEquals(1, f[index("kForceAlt0Bounce")])
     }
 
     @Test
@@ -74,17 +83,18 @@ class ConfigMappingTest {
     }
 
     @Test
-    fun theDomainHasNoDefault() {
-        // maxInflightMs may be left out; domain may not. The compiler-generated default constructor takes a
-        // bit mask, one bit per parameter that has a default: only bit 2 (maxInflightMs) may be set.
-        val ctor = StreamPolicy::class.java.declaredConstructors.single { it.parameterTypes.size == 5 }
-        val withDefaultedInflight = ctor.newInstance(SilenceDomain.PCM, 10, 0, 1 shl 2, null) as StreamPolicy
-        assertEquals(StreamPolicy.DEFAULT_MAX_INFLIGHT_MS, withDefaultedInflight.maxInflightMs)
-        val params = StreamPolicy::class.constructors.first().parameters
-        val byName = params.associateBy { it.name }
+    fun theDomainAndTheRingHaveNoDefault() {
+        val byName = StreamPolicy::class.constructors.first().parameters.associateBy { it.name }
         assertTrue(byName.getValue("domain").isOptional.not(), "domain must be required")
         assertTrue(byName.getValue("ringFrames").isOptional.not(), "ringFrames must be required")
-        assertTrue(byName.getValue("maxInflightMs").isOptional)
+        for (name in listOf("maxInflightMs", "postSelectDelayMs", "setInterfaceAttempts", "forceAlt0Bounce")) {
+            assertTrue(byName.getValue(name).isOptional, name)
+        }
+        val defaulted = StreamPolicy(SilenceDomain.PCM, 10)
+        assertEquals(StreamPolicy.DEFAULT_MAX_INFLIGHT_MS, defaulted.maxInflightMs)
+        assertEquals(150, defaulted.postSelectDelayMs)
+        assertEquals(5, defaulted.setInterfaceAttempts)
+        assertEquals(true, defaulted.forceAlt0Bounce)
     }
 
     @Test
@@ -125,12 +135,145 @@ class ConfigMappingTest {
     }
 
     @Test
-    fun dopSourceFramesAreTwoDsdBytesPerChannel() {
+    fun dopSourceFramesAreTheWireFrame() {
+        // The ring and the pull carry packed 3-byte frames in every domain: 3 bytes per channel in DoP.
         val plan = TestPlans.plan(subslotBytes = 3, channels = 2)
-        assertEquals(4, ConfigMapping.sourceFrameBytes(plan, SilenceDomain.DOP_MSB))
-        assertEquals(4, ConfigMapping.sourceFrameBytes(plan, SilenceDomain.DOP_LSB))
-        assertEquals(6, ConfigMapping.sourceFrameBytes(plan, SilenceDomain.PCM))
-        assertEquals(6, ConfigMapping.sourceFrameBytes(plan, SilenceDomain.DSD_MSB))
+        assertEquals(6, ConfigMapping.sourceFrameBytes(plan))
+        assertEquals(6, ConfigMapping.sourceFrameBytes(plan))
+        assertEquals(6, ConfigMapping.sourceFrameBytes(plan))
+        assertEquals(6, ConfigMapping.sourceFrameBytes(plan))
+        assertEquals(plan.frameBytes, ConfigMapping.sourceFrameBytes(plan))
+    }
+
+    @Test
+    fun theWriteFrameIsTwoDsdBytesPerChannelInDopAndTheRingFrameElsewhere() {
+        val dop = TestPlans.plan(subslotBytes = 3, channels = 2)
+        assertEquals(4, ConfigMapping.writeFrameBytes(dop, SilenceDomain.DOP_MSB))
+        assertEquals(4, ConfigMapping.writeFrameBytes(dop, SilenceDomain.DOP_LSB))
+        assertEquals(6, ConfigMapping.writeFrameBytes(dop, SilenceDomain.PCM))
+        assertEquals(8, ConfigMapping.writeFrameBytes(TestPlans.plan(rawData = true), SilenceDomain.DSD_LSB))
+    }
+
+    @Test
+    fun theDopFrameBytesFieldAgreesWithTheSourceFrameBytes() {
+        val plan = TestPlans.plan(rawData = false, subslotBytes = 3)
+        val policy = StreamPolicy(SilenceDomain.DOP_LSB, ringFrames = 1000)
+        ConfigMapping.validate(plan, policy)
+        assertEquals(ConfigMapping.sourceFrameBytes(plan), ConfigMapping.fields(plan, policy, false)[index("kFrameBytes")])
+    }
+
+    @Test
+    fun theRingBoundUsesTheWireFrameInDop() {
+        val plan = TestPlans.plan(rawData = false, subslotBytes = 3)
+        // 6 bytes per frame: 2^31 / 6 + 1 frames hold more than Int.MAX_VALUE bytes.
+        assertFailsWith<IllegalArgumentException> {
+            ConfigMapping.validate(plan, StreamPolicy(SilenceDomain.DOP_MSB, Int.MAX_VALUE / 6 + 1))
+        }
+        ConfigMapping.validate(plan, StreamPolicy(SilenceDomain.DOP_MSB, Int.MAX_VALUE / 6))
+    }
+
+    @Test
+    fun theOpenSettingsCarryTheirDefaults() {
+        val plan = TestPlans.plan()
+        val f = ConfigMapping.fields(plan, StreamPolicy(SilenceDomain.PCM, 100), true)
+        assertEquals(150, f[index("kPostSelectDelayMs")])
+        assertEquals(5, f[index("kSetInterfaceAttempts")])
+        assertEquals(1, f[index("kForceAlt0Bounce")])
+    }
+
+    @Test
+    fun theOpenSettingsOfThePolicyLandAsGiven() {
+        val plan = TestPlans.plan()
+        val policy = StreamPolicy(SilenceDomain.PCM, 100, postSelectDelayMs = 0, setInterfaceAttempts = 2, forceAlt0Bounce = false)
+        val f = ConfigMapping.fields(plan, policy, true)
+        assertEquals(listOf(0, 2, 0), listOf(f[index("kPostSelectDelayMs")], f[index("kSetInterfaceAttempts")], f[index("kForceAlt0Bounce")]))
+        val other = ConfigMapping.fields(plan, StreamPolicy(SilenceDomain.PCM, 100, postSelectDelayMs = 400, setInterfaceAttempts = 4, forceAlt0Bounce = true), true)
+        assertEquals(listOf(400, 4, 1), listOf(other[index("kPostSelectDelayMs")], other[index("kSetInterfaceAttempts")], other[index("kForceAlt0Bounce")]))
+    }
+
+    @Test
+    fun theDelayAndTheAttemptsAreCoercedToTheirRanges() {
+        val plan = TestPlans.plan()
+        val delays = mapOf(-5 to 0, 0 to 0, 500 to 500, 9999 to 500)
+        for ((given, mapped) in delays) {
+            val f = ConfigMapping.fields(plan, StreamPolicy(SilenceDomain.PCM, 100, postSelectDelayMs = given), true)
+            assertEquals(mapped, f[index("kPostSelectDelayMs")], "delay $given")
+        }
+        val attempts = mapOf(0 to 1, 1 to 1, 5 to 5, 9 to 5)
+        for ((given, mapped) in attempts) {
+            val f = ConfigMapping.fields(plan, StreamPolicy(SilenceDomain.PCM, 100, setInterfaceAttempts = given), true)
+            assertEquals(mapped, f[index("kSetInterfaceAttempts")], "attempts $given")
+        }
+    }
+
+    @Test
+    fun theOpenSettingsDoNotDependOnThePlan() {
+        for (plan in listOf(TestPlans.plan(), TestPlans.plan(speed = UsbSpeed.FULL, sync = SyncType.ADAPTIVE, feedback = null), TestPlans.plan(rawData = true))) {
+            val domain = if (plan.rawData) SilenceDomain.DSD_MSB else SilenceDomain.PCM
+            val f = ConfigMapping.fields(plan, StreamPolicy(domain, 100), false)
+            assertEquals(listOf(150, 5, 1), listOf(f[index("kPostSelectDelayMs")], f[index("kSetInterfaceAttempts")], f[index("kForceAlt0Bounce")]))
+        }
+    }
+
+    private fun armingOf(f: IntArray): List<Int> = listOf(
+        f[index("kCaptureInterfaceNumber")], f[index("kCaptureAltSetting")], f[index("kCaptureEndpointAddress")],
+        f[index("kCaptureMaxPacketSize")], f[index("kCaptureBytesPerFrame")], f[index("kAnsweringPermitted")],
+    )
+
+    private fun source(vararg alts: AnsweringWitness.CaptureAlt) =
+        AnsweringWitness.Source(captureInterface = 9, inEndpointAddress = 0x8A, bInterval = 1, alts = alts.toList())
+
+    private val alt3 = AnsweringWitness.CaptureAlt(alt = 3, maxPacketBytes = 104, bytesPerFrame = 8)
+
+    private fun armed(): io.github.magosvox.libuac.plan.PlaybackPlan = TestPlans.plan(feedback = null, answering = source(alt3))
+
+    @Test
+    fun aGivenCaptureAltArmsTheFields() {
+        val plan = armed()
+        val policy = StreamPolicy(SilenceDomain.PCM, 100)
+        ConfigMapping.validate(plan, policy)
+        val f = ConfigMapping.fields(plan, policy, true, alt3)
+        assertEquals(listOf(9, 3, 0x8A, 104, 8, 1), armingOf(f))
+        // The playback fields are untouched by the arming.
+        assertEquals(0, f[index("kFeedbackEndpointAddress")])
+        assertEquals(0x0B, f[index("kEndpointAddress")])
+    }
+
+    @Test
+    fun theAltIsTakenAsGivenNotChosenAgain() {
+        // The mapping does not pick among the source's alts: the caller resolved one.
+        val plan = TestPlans.plan(
+            feedback = null,
+            answering = source(alt3, AnsweringWitness.CaptureAlt(alt = 2, maxPacketBytes = 104, bytesPerFrame = 8)),
+        )
+        val other = AnsweringWitness.CaptureAlt(alt = 7, maxPacketBytes = 512, bytesPerFrame = 6)
+        assertEquals(listOf(9, 7, 0x8A, 512, 6, 1), armingOf(ConfigMapping.fields(plan, StreamPolicy(SilenceDomain.PCM, 100), false, other)))
+    }
+
+    @Test
+    fun noCaptureAltLeavesTheStageUnarmedWhateverThePlanCarries() {
+        val policy = StreamPolicy(SilenceDomain.PCM, 100)
+        assertUnarmed(ConfigMapping.fields(armed(), policy, true))
+        assertUnarmed(ConfigMapping.fields(armed(), policy, true, null))
+    }
+
+    @Test
+    fun aPlanWithNoAnsweringSourceIsNotArmedEvenWithAnAlt() {
+        val policy = StreamPolicy(SilenceDomain.PCM, 100)
+        assertUnarmed(ConfigMapping.fields(TestPlans.plan(), policy, true, alt3))
+        assertUnarmed(ConfigMapping.fields(TestPlans.plan(feedback = null), policy, true, alt3))
+    }
+
+    @Test
+    fun anUnmetWitnessIsNotArmed() {
+        for (condition in AnsweringCondition.entries) {
+            val plan = TestPlans.plan(feedback = null, answering = AnsweringWitness.Unmet(condition))
+            assertUnarmed(ConfigMapping.fields(plan, StreamPolicy(SilenceDomain.PCM, 100), true, alt3))
+        }
+    }
+
+    private fun assertUnarmed(f: IntArray) {
+        assertEquals(listOf(-1, -1, -1, 0, 0, 0), armingOf(f))
     }
 
     @Test

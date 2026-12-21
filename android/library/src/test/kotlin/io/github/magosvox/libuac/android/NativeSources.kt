@@ -37,6 +37,35 @@ internal object NativeSources {
         Regex("""\b(k[A-Za-z0-9]+)\b""").findAll(body).map { it.groupValues[1] }.filter { it != "kCfgFieldCount" }.toList()
     }
 
+    val externs: String by lazy { File(root, "android/library/src/main/kotlin/io/github/magosvox/libuac/android/UacNative.kt").readText() }
+
+    /** One JNI entry point as written in Kotlin (`external fun`) or in C++ (`Java_..._UacNative_name`): parameter and return types. */
+    data class Entry(val name: String, val parameters: List<String>, val returns: String)
+
+    private val kotlinToJni = mapOf(
+        "Int" to "jint", "Long" to "jlong", "Boolean" to "jboolean", "IntArray" to "jintArray", "ByteArray" to "jbyteArray",
+        "LongArray" to "jlongArray", "ByteBuffer" to "jobject", "Unit" to "void",
+    )
+
+    /** The `external fun` declarations of the Kotlin object, by name, with types already mapped to their JNI spelling. */
+    val kotlinEntries: Map<String, Entry> by lazy {
+        Regex("""external fun (native[A-Za-z0-9]+)\(([^)]*)\)(?::\s*([A-Za-z]+)\??)?""").findAll(externs).associate { m ->
+            val params = m.groupValues[2].split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                .map { kotlinToJni.getValue(it.substringAfter(':').trim().removeSuffix("?")) }
+            m.groupValues[1] to Entry(m.groupValues[1], params, kotlinToJni.getValue(m.groupValues[3].ifEmpty { "Unit" }))
+        }
+    }
+
+    /** The exported functions of the JNI source, by name, without the environment and class arguments. */
+    val jniEntries: Map<String, Entry> by lazy {
+        Regex("""JNIEXPORT\s+(\w+)\s+JNICALL\s+Java_io_github_magosvox_libuac_android_UacNative_(native[A-Za-z0-9]+)\(([^)]*)\)""")
+            .findAll(jni).associate { m ->
+                val params = m.groupValues[3].split(',').map { it.trim() }.filter { it.isNotEmpty() }.drop(2)
+                    .map { it.trim().split(Regex("""\s+""")).first() }
+                m.groupValues[2] to Entry(m.groupValues[2], params, m.groupValues[1])
+            }
+    }
+
     fun snakeToCamel(name: String): String =
         name.split('_').mapIndexed { i, part -> if (i == 0) part else part.replaceFirstChar { it.uppercase() } }.joinToString("")
 }

@@ -110,7 +110,7 @@ class RateRangeQueryTest {
         assertTrue((query(port) as RateRange.Unknown).outcome is ControlOutcome.ResponseRejected)
     }
 
-    // reference: DescriptorScanner.kt:1677-1687, every sub-range of a complete answer is kept as read
+    // every sub-range of a complete answer is kept as read
 
     @Test
     fun `a minimum above its maximum is returned as read`() {

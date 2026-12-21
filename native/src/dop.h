@@ -34,15 +34,9 @@ int PackDop(const uint8_t* in, int frames, int channels, bool reverse_bits, bool
 /**
  * Writes the two-frame DoP idle pattern (6 * channels bytes): frame 0 carries marker 0x05, frame 1 marker
  * 0xFA; both payload bytes of every channel are `idle`. The caller passes kDsdIdleMsb for a source of
- * MSB-first bytes and kDsdIdleLsb for a source that is reversed while packing.
+ * MSB-first bytes and kDsdIdleLsb for LSB-first bytes (reversed while packing).
  */
 void BuildDopIdlePattern(int channels, uint8_t idle, uint8_t* out);
-
-/**
- * The idle-pattern offset that makes the next idle byte carry the marker that follows the last packed audio
- * frame: 0 when the next marker is even, else one frame in. Used when the idle fill is realigned to the audio.
- */
-inline int DopIdleOffset(bool marker_even, int bytes_per_frame) { return marker_even ? 0 : bytes_per_frame; }
 
 }  // namespace libuac
 

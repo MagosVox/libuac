@@ -115,7 +115,7 @@ public class MainActivity : Activity() {
             setOnClickListener { onStartClicked() }
         }
         endButton = Button(this).apply {
-            text = "End content (flush, stop, close, free)"
+            text = "End content (flush, idle tail, close, free)"
             setOnClickListener { player?.submit { player?.end() } }
         }
         pauseButton = Button(this).apply {
@@ -131,7 +131,7 @@ public class MainActivity : Activity() {
             setOnClickListener { player?.let { p -> p.submit { p.seek(3) } } }
         }
         sequenceButton = Button(this).apply {
-            text = "Run sequence: open, start, pause, resume, stop, close, free"
+            text = "Run sequence: open, start, pause, resume, end (flush, idle tail, close, free)"
             setOnClickListener {
                 val p = player ?: return@setOnClickListener
                 val mode = selectedMode()

@@ -14,11 +14,13 @@
 
 #include <linux/usbdevice_fs.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -44,8 +46,8 @@ struct SetIfCall {
     int result_errno;  // 0 on success
 };
 
-// One open-path step seen on the control thread, in order: 'S' set-interface (a=interface, b=alt, c=errno),
-// 'Z' sleep (a=microseconds), 'D' dup (a=new fd), 'C' close (a=fd).
+// One step seen by the kernel, in order: 'S' set-interface (a=interface, b=alt, c=errno), 'Z' sleep on the control
+// thread (a=microseconds), 'D' dup (a=new fd), 'C' close (a=fd), 'U' an accepted IN submit (a=endpoint, b=packets).
 struct Event {
     char kind;
     int a;
@@ -68,6 +70,13 @@ struct FeedbackUrbRecord {
     int buffer_length = 0;
     int packets = 0;
     int first_packet_length = 0;
+    std::vector<int> packet_lengths;  // every packet's requested length
+};
+
+// One packet of a multi-packet IN completion: its status and the bytes it carried.
+struct InPacket {
+    int status = 0;
+    int actual_length = 0;
 };
 
 class ScriptedKernel {
@@ -78,6 +87,10 @@ public:
     int submit_fail_errno = 0;            // nonzero: every OUT submit fails with -errno
     std::deque<int> submit_script;        // positive errno per OUT submit attempt, consumed first; 0 = accepted
     int feedback_submit_fail_errno = 0;   // nonzero: every IN submit fails with -errno
+    std::deque<int> feedback_submit_script;  // positive errno per IN submit attempt, consumed first; 0 = accepted
+    // Which interface an endpoint belongs to. Empty (the default): an alternate-0 request completes every pending
+    // URB. Non-empty: it completes only the pending URBs whose endpoint is mapped to that interface.
+    std::map<int, int> endpoint_interface;
     bool wedged = false;                  // never completes URBs; DISCARDURB does not complete them either
     // When true (the default), a reap made on the control thread (stop and close playing out the queue) finds the
     // oldest pending OUT URB completed, as a device that plays its queue out would. Set false to make stop wait
@@ -102,6 +115,11 @@ public:
     // The packet status a discarded or killed URB is left with (usb_kill_urb leaves -ENOENT).
     int kill_status = -ENOENT;
     bool out_ep_is_feedback(int ep) const { return (ep & 0x80) != 0; }
+    // Allocation seam. Every URB and buffer the stream allocates comes through it. 0: allocations succeed. N > 0:
+    // the Nth allocation from now (counting from 1) returns nothing, once.
+    int fail_alloc_nth = 0;
+    // Thread-start seam. Nonzero: the next worker start is refused with -errno.
+    int thread_start_fail_errno = 0;
 
     static int ThreadIdOfCaller() { return ThreadIdThunk(nullptr); }
 
@@ -115,6 +133,8 @@ public:
         o.sleep_us = &ScriptedKernel::SleepThunk;
         o.thread_id = &ScriptedKernel::ThreadIdThunk;
         o.set_priority = &ScriptedKernel::SetPriorityThunk;
+        o.alloc = &ScriptedKernel::AllocThunk;
+        o.thread_start = &ScriptedKernel::ThreadStartThunk;
         o.user = this;
         return o;
     }
@@ -124,6 +144,8 @@ public:
 
     // The device is gone from this moment.
     void Unplug() { std::lock_guard<std::mutex> l(m_); unplugged_ = true; cv_.notify_all(); }
+    // The device is back (a test ending a loss so that a later stream can reap what the lost one left).
+    void Replug() { std::lock_guard<std::mutex> l(m_); unplugged_ = false; unplug_after_out_submits = -1; cv_.notify_all(); }
     bool Unplugged() const { std::lock_guard<std::mutex> l(m_); return unplugged_; }
 
     // ---- observation ----
@@ -135,6 +157,28 @@ public:
         return it == control_sleeps_.end() ? 0 : it->second;
     }
     int FeedbackSubmitAttemptCount() const { std::lock_guard<std::mutex> l(m_); return fb_submit_attempts_; }
+    // Allocations requested through the seam (refused ones included), and the sizes asked for, in order.
+    int AllocCount() const { std::lock_guard<std::mutex> l(m_); return static_cast<int>(alloc_sizes_.size()); }
+    std::vector<size_t> AllocSizes() const { std::lock_guard<std::mutex> l(m_); return alloc_sizes_; }
+    int ThreadStartCount() const { std::lock_guard<std::mutex> l(m_); return thread_starts_; }
+    // DISCARDURB requests that named this endpoint, whether or not the URB was still pending.
+    int DiscardsOfEndpoint(int endpoint) const {
+        std::lock_guard<std::mutex> l(m_);
+        auto it = discards_by_ep_.find(endpoint);
+        return it == discards_by_ep_.end() ? 0 : it->second;
+    }
+    // The packet count of the oldest pending IN URB (0 when none is pending).
+    int FrontFeedbackPackets() const {
+        std::lock_guard<std::mutex> l(m_);
+        return pending_fb_.empty() ? 0 : pending_fb_.front()->number_of_packets;
+    }
+    // How many accepted IN submits named this endpoint (the recorded ones).
+    int InSubmitsOnEndpoint(int endpoint) const {
+        std::lock_guard<std::mutex> l(m_);
+        int n = 0;
+        for (const auto& r : fb_records_) n += (r.endpoint == endpoint) ? 1 : 0;
+        return n;
+    }
     // The (tid, nice) pairs the stream asked to apply to the worker, in order.
     std::vector<std::pair<int, int>> PriorityCalls() const { std::lock_guard<std::mutex> l(m_); return priority_calls_; }
     int WorkerSleepsOf(int us) const {
@@ -217,6 +261,32 @@ public:
         return true;
     }
 
+    // Completes the oldest pending IN URB with one result per packet (a shorter list repeats its last entry, so a
+    // window of equal packets is one entry). Every packet's bytes read as zero: only the lengths are meaningful.
+    bool CompleteCapture(const std::vector<InPacket>& packets) {
+        std::lock_guard<std::mutex> l(m_);
+        if (pending_fb_.empty() || packets.empty()) return false;
+        usbdevfs_urb* u = pending_fb_.front();
+        pending_fb_.pop_front();
+        int total = 0;
+        for (int p = 0; p < u->number_of_packets; p++) {
+            const InPacket& r = packets[std::min(static_cast<size_t>(p), packets.size() - 1)];
+            u->iso_frame_desc[p].actual_length = static_cast<unsigned>(r.actual_length);
+            u->iso_frame_desc[p].status = static_cast<unsigned>(r.status);
+            total += r.actual_length;
+        }
+        u->status = 0;
+        u->actual_length = total;
+        completed_.push_back(u);
+        return true;
+    }
+    // The same for a window whose packet p carries frames[p] whole frames of bytes_per_frame bytes, all with status 0.
+    bool CompleteCaptureFrames(const std::vector<int>& frames, int bytes_per_frame) {
+        std::vector<InPacket> packets;
+        for (int f : frames) packets.push_back({0, f * bytes_per_frame});
+        return CompleteCapture(packets);
+    }
+
     // Completes every pending URB (OUT and feedback) as the kernel does when the alternate setting is reset or an
     // URB is discarded. Used by "late completion" tests on a wedged kernel.
     void ReleaseWedge() {
@@ -254,6 +324,21 @@ public:
 private:
     static int IoctlThunk(void* u, int fd, unsigned long req, void* arg) {
         return static_cast<ScriptedKernel*>(u)->Ioctl(fd, req, arg);
+    }
+    static void* AllocThunk(void* u, size_t bytes) { return static_cast<ScriptedKernel*>(u)->Alloc(bytes); }
+    static int ThreadStartThunk(void* u) { return static_cast<ScriptedKernel*>(u)->ThreadStart(); }
+    void* Alloc(size_t bytes) {
+        {
+            std::lock_guard<std::mutex> l(m_);
+            alloc_sizes_.push_back(bytes);
+            if (fail_alloc_nth > 0 && --fail_alloc_nth == 0) return nullptr;
+        }
+        return std::calloc(1, bytes);
+    }
+    int ThreadStart() {
+        std::lock_guard<std::mutex> l(m_);
+        ++thread_starts_;
+        return thread_start_fail_errno != 0 ? -thread_start_fail_errno : 0;
     }
     static int ThreadIdThunk(void*) {
         return 1000 + static_cast<int>(std::hash<std::thread::id>()(std::this_thread::get_id()) % 100000);
@@ -320,6 +405,24 @@ private:
         pending_fb_.clear();
         cv_.notify_all();
     }
+    // Completes (killed) the pending URBs of one interface only; endpoints that are not mapped are left pending.
+    void KillInterfaceLocked(int iface) {
+        auto belongs = [&](usbdevfs_urb* u) {
+            auto it = endpoint_interface.find(u->endpoint);
+            return it != endpoint_interface.end() && it->second == iface;
+        };
+        for (auto* q : {&pending_out_, &pending_fb_}) {
+            for (auto it = q->begin(); it != q->end();) {
+                if (belongs(*it)) {
+                    KillOneLocked(*it);
+                    it = q->erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        cv_.notify_all();
+    }
     void KillOneLocked(usbdevfs_urb* u) {
         for (int p = 0; p < u->number_of_packets; p++) {
             u->iso_frame_desc[p].actual_length = 0;
@@ -347,7 +450,10 @@ private:
             setifs_.push_back({static_cast<int>(si->interface), static_cast<int>(si->altsetting), err});
             events_.push_back({'S', static_cast<int>(si->interface), static_cast<int>(si->altsetting), err});
             if (unplugged_) err = ENODEV;
-            if (err == 0 && si->altsetting == 0 && !wedged) KillAllLocked();  // usb_kill_urb on the old alternate
+            if (err == 0 && si->altsetting == 0 && !wedged) {  // usb_kill_urb on the old alternate
+                if (endpoint_interface.empty()) KillAllLocked();
+                else KillInterfaceLocked(static_cast<int>(si->interface));
+            }
             cv_.notify_all();
             return err == 0 ? 0 : -err;
         }
@@ -378,8 +484,15 @@ private:
                 pending_out_.push_back(u);
                 if (unplug_after_out_submits >= 0 && out_submits_ >= unplug_after_out_submits) unplugged_ = true;
             } else {
-                if (feedback_submit_fail_errno != 0) return -feedback_submit_fail_errno;
+                if (!feedback_submit_script.empty()) {
+                    const int e = feedback_submit_script.front();
+                    feedback_submit_script.pop_front();
+                    if (e != 0) { cv_.notify_all(); return -e; }
+                } else if (feedback_submit_fail_errno != 0) {
+                    return -feedback_submit_fail_errno;
+                }
                 fb_submits_++;
+                events_.push_back({'U', u->endpoint, u->number_of_packets, 0});
                 FeedbackUrbRecord r;
                 r.endpoint = u->endpoint;
                 r.flags = u->flags;
@@ -387,6 +500,7 @@ private:
                 r.buffer_length = u->buffer_length;
                 r.packets = u->number_of_packets;
                 r.first_packet_length = u->number_of_packets > 0 ? static_cast<int>(u->iso_frame_desc[0].length) : 0;
+                for (int p = 0; p < u->number_of_packets; p++) r.packet_lengths.push_back(static_cast<int>(u->iso_frame_desc[p].length));
                 if (fb_records_.size() < kMaxRecords) fb_records_.push_back(r);
                 pending_fb_.push_back(u);
             }
@@ -396,6 +510,7 @@ private:
         if (req == USBDEVFS_DISCARDURB) {
             auto* u = static_cast<usbdevfs_urb*>(arg);
             discards_++;
+            discards_by_ep_[u->endpoint]++;
             if (unplugged_) return -ENODEV;
             if (complete_feedback_on_discard != 999 && !fb_discard_hook_done_ && !pending_fb_.empty()) {
                 fb_discard_hook_done_ = true;
@@ -465,6 +580,9 @@ private:
     bool fb_discard_hook_done_ = false;
     std::map<int, int> worker_sleeps_, control_sleeps_;
     int fb_submit_attempts_ = 0;
+    std::vector<size_t> alloc_sizes_;
+    int thread_starts_ = 0;
+    std::map<int, int> discards_by_ep_;
     std::vector<std::pair<int, int>> priority_calls_;
     std::vector<int> dups_, closes_, sleeps_us_;
     std::vector<SetIfCall> setifs_;

@@ -202,7 +202,7 @@ class Uac1ParseTest {
 
     @Test
     fun `a release below 2_00 is UAC1 and 2_00 or more is UAC2`() {
-        // reference: DescriptorScanner.kt:888,1388, UAC2 iff bcdADC >= 0x0200
+        // UAC2 iff bcdADC >= 0x0200
         for ((bcd, version) in listOf(0x0000 to UacVersion.UAC1, 0x0100 to UacVersion.UAC1, 0x01FF to UacVersion.UAC1, 0x0200 to UacVersion.UAC2, 0x0210 to UacVersion.UAC2, 0x0300 to UacVersion.UAC2)) {
             val header = Desc.acHeader1(listOf(1)).also { it[3] = (bcd and 0xFF).toByte(); it[4] = (bcd shr 8).toByte() }
             val function = parseConfiguration(Desc.blob(Desc.acInterface(0), header)).function!!
@@ -236,7 +236,7 @@ class Uac1ParseTest {
 
     @Test
     fun `a UAC1 AS_GENERAL of 4 bytes still gives the terminal link`() {
-        // reference: DescriptorScanner.kt:1005-1009, terminalLink at length >= 4
+        // terminalLink at length >= 4
         val general = Desc.asGeneral1(7).copyOf(4).also { it[0] = 4 }
         val raw = Desc.blob(playbackFunction(), Desc.asInterface(1, 1, 1), general, Desc.format1Discrete(listOf(48000)), Desc.endpoint9(0x01, Desc.ISO_ADAPTIVE_DATA, 200, 1))
         val alt = parseConfiguration(raw).function!!.altOf(1, 1)!!
@@ -246,7 +246,6 @@ class Uac1ParseTest {
 
     @Test
     fun `a rate list longer than its descriptor keeps the leading complete rates`() {
-        // reference: DescriptorScanner.kt:1074-1086
         val full = Desc.format1Discrete(listOf(44100, 48000, 96000))
         val cut = full.copyOf(full.size - 3).also { it[0] = (full.size - 3).toByte() }
         val raw = Desc.blob(playbackFunction(), Desc.asInterface(1, 1, 1), Desc.asGeneral1(1), cut, Desc.endpoint9(0x01, Desc.ISO_ADAPTIVE_DATA, 200, 1))
@@ -278,7 +277,7 @@ class Uac1ParseTest {
         assertFalse(format.rawData)
     }
 
-    // ---- CS_ENDPOINT: the last one in the alt, anywhere (reference DescriptorScanner.kt:756-783) ----
+    // ---- CS_ENDPOINT: the last one in the alt, anywhere ----
 
     private fun samplingControlOf(vararg parts: ByteArray): Boolean? =
         parseConfiguration(Desc.blob(playbackFunction(), Desc.asInterface(1, 1, 1), Desc.asGeneral1(1), Desc.format1Discrete(listOf(48000)), *parts))
@@ -307,7 +306,7 @@ class Uac1ParseTest {
 
     @Test
     fun `a discrete rate outside 8000 to 6000000 Hz is dropped from the list`() {
-        // reference: UsbIsoMath.kt:188, the rate admission band
+        // the rate admission band
         val raw = Desc.blob(
             playbackFunction(), Desc.asInterface(1, 1, 1), Desc.asGeneral1(1),
             Desc.format1Discrete(listOf(4_000, 7_999, 8_000, 48_000, 6_000_000, 6_000_001)),

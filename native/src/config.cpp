@@ -26,7 +26,20 @@ const char* ValidateConfig(const uac_stream_config& c) {
 void Normalize(uac_stream_config* c) {
     c->max_inflight_ms = std::clamp(c->max_inflight_ms, 1, kMaxInflightMs);
     c->packet_rate_hz = std::max(1, c->packet_rate_hz);
+    c->set_interface_attempts = std::max(1, c->set_interface_attempts);
     c->sync &= 3;
+}
+
+bool AnsweringGeometryComplete(const uac_stream_config& c) {
+    return c.answering_permitted == 1 && c.feedback_endpoint_address <= 0 && c.sync == UAC_SYNC_ASYNC &&
+           c.capture_interface_number >= 0 && c.capture_interface_number != c.interface_number &&
+           c.capture_alt_setting > 0 && (c.capture_endpoint_address & 0x80) != 0 && c.capture_bytes_per_frame > 0 &&
+           c.capture_max_packet_size >= c.capture_bytes_per_frame && c.capture_max_packet_size <= kCaptureMaxPacketLimit;
+}
+
+int CapturePacketsPerUrb(int packet_rate_hz) {
+    const long long packets = static_cast<long long>(packet_rate_hz) * kCaptureWindowMs / 1000;
+    return static_cast<int>(std::clamp<long long>(packets, 1, kCaptureMaxPacketsPerUrb));
 }
 
 Derived Derive(const uac_stream_config& c) {

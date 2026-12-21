@@ -74,13 +74,67 @@ uac_status uac_stream_stop(uac_stream* s) { g_last_stream = s; g_stop_calls++; r
 void uac_stream_close(uac_stream*) {}
 int uac_stream_worker_tid(const uac_stream*) { return -1; }
 void uac_stream_free(uac_stream*) {}
-// Fills the 32 counters in memory order with 1000 + position.
+// Control stand-ins: each records its argument and answers with a settable status.
+int g_pause_state_calls = 0, g_last_pause_state = -1;
+int g_silence_byte_calls = 0, g_last_silence_byte = -1;
+int g_pattern_calls = 0, g_last_pattern_len = -1;
+std::vector<uint8_t> g_last_pattern;
+bool g_last_pattern_null = false;
+int g_tail_requests = 0, g_tail_complete_value = 0;
+uac_status g_control_result = UAC_OK;
+int64_t g_pipeline = 11, g_inflight_source = 22, g_completed_source = 44;
+int g_inflight_urbs = 33;
+// pack_dop: records every call and writes frame bytes so a test can see where each frame landed. Frame number n
+// (counted from the first frame this stand-in packed) is written as a run of the byte 0xA0 + (n % 16).
+struct PackCall {
+    int frames;
+    int reverse;
+    uint8_t first_raw_byte;
+    uint8_t* out;
+};
+std::vector<PackCall> g_pack_calls;
+int64_t g_packed_total = 0;
+int g_pack_fail_on_call = -1;  // the 0-based call that returns -1
+int g_pack_frame_bytes = 6;
+extern "C" {
+uac_status uac_stream_set_pause_state(uac_stream* s, int paused) {
+    g_last_stream = s; g_pause_state_calls++; g_last_pause_state = paused; return g_control_result;
+}
+uac_status uac_stream_set_silence_byte(uac_stream* s, int b) {
+    g_last_stream = s; g_silence_byte_calls++; g_last_silence_byte = b; return g_control_result;
+}
+uac_status uac_stream_set_silence_pattern(uac_stream* s, const uint8_t* p, int len) {
+    g_last_stream = s; g_pattern_calls++; g_last_pattern_len = len; g_last_pattern_null = (p == nullptr);
+    g_last_pattern.assign(p, p + (p == nullptr ? 0 : len));
+    return g_control_result;
+}
+uac_status uac_stream_request_tail(uac_stream* s) { g_last_stream = s; g_tail_requests++; return g_control_result; }
+int uac_stream_tail_complete(const uac_stream* s) { g_last_stream = s; return g_tail_complete_value; }
+int64_t uac_stream_pipeline_bytes(const uac_stream* s) { g_last_stream = s; return g_pipeline; }
+int64_t uac_stream_inflight_source_bytes(const uac_stream* s) { g_last_stream = s; return g_inflight_source; }
+int uac_stream_inflight_urbs(const uac_stream* s) { g_last_stream = s; return g_inflight_urbs; }
+int64_t uac_stream_completed_source_bytes(const uac_stream* s) { g_last_stream = s; return g_completed_source; }
+int uac_stream_pack_dop(uac_stream* s, const uint8_t* raw, int frames, int reverse, uint8_t* out) {
+    g_last_stream = s;
+    const int call = static_cast<int>(g_pack_calls.size());
+    g_pack_calls.push_back({frames, reverse, raw == nullptr ? uint8_t{0} : raw[0], out});
+    if (call == g_pack_fail_on_call) return -1;
+    for (int f = 0; f < frames; f++) {
+        std::memset(out + static_cast<size_t>(f) * g_pack_frame_bytes, 0xA0 + static_cast<int>((g_packed_total + f) % 16),
+                    static_cast<size_t>(g_pack_frame_bytes));
+    }
+    g_packed_total += frames;
+    return frames * g_pack_frame_bytes;
+}
+}
+
+// Fills the 33 counters in memory order with 1000 + position.
 uac_status uac_stream_get_counters(const uac_stream* s, struct uac_stream_counters* out) {
     g_last_stream = s;
     g_counters_calls++;
     if (out->struct_size != sizeof(struct uac_stream_counters)) return UAC_ERR_CONFIG;
     int64_t* p = &out->last_packet_bytes;
-    for (int i = 0; i < 32; i++) p[i] = 1000 + i;
+    for (int i = 0; i < 33; i++) p[i] = 1000 + i;
     return UAC_OK;
 }
 }
@@ -266,8 +320,8 @@ TEST(Ring_RingBufferExposesTheStorageAndItsByteSize) {
 }
 
 TEST(Open_RefusesAWrongConfigArrayOrRingSizeBeforeTouchingTheStream) {
-    auto call = [](jintArray cfg, jlong ring_frames, jint frame_bytes) {
-        jlongArray out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, -1, cfg, ring_frames, frame_bytes);
+    auto call = [](jintArray cfg, jlong ring_frames) {
+        jlongArray out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, -1, cfg, ring_frames);
         CHECK(out != nullptr);
         const jlong handle = out->values[0];
         const jlong status = out->values[1];
@@ -277,29 +331,37 @@ TEST(Open_RefusesAWrongConfigArrayOrRingSizeBeforeTouchingTheStream) {
     };
     _jintArray good;
     good.values.assign(kCfgFieldCount, 1);
+    _jintArray wide;
+    wide.values.assign(kCfgFieldCount, 1);
+    wide.values[kFrameBytes] = 8;
+    _jintArray noFrame;
+    noFrame.values.assign(kCfgFieldCount, 1);
+    noFrame.values[kFrameBytes] = 0;
     _jintArray tooShort;
     tooShort.values.assign(kCfgFieldCount - 1, 1);
     _jintArray tooLong;
     tooLong.values.assign(kCfgFieldCount + 1, 1);
 
-    call(nullptr, 100, 8);
-    call(&tooShort, 100, 8);
-    call(&tooLong, 100, 8);
-    call(&good, 0, 8);                       // no frames
-    call(&good, 100, 0);                     // no frame bytes
-    call(&good, (INT64_C(1) << 31) / 8 + 1, 8);  // more than 2 GiB
+    call(nullptr, 100);
+    call(&tooShort, 100);
+    call(&tooLong, 100);
+    call(&good, 0);                       // no frames
+    call(&noFrame, 100);                  // no frame bytes
+    call(&wide, (INT64_C(1) << 31) / 8);      // exactly 2 GiB
+    call(&wide, (INT64_C(1) << 31) / 8 + 1);  // more than 2 GiB
     CHECK_EQ(g_open_calls, 0);
 }
 
 TEST(Open_HandsEveryConfigFieldToItsStructMember) {
     // Distinct value per position, in CfgField order (the enum in uac_jni.cpp, mirrored by ConfigMapping.kt).
     _jintArray cfg;
-    cfg.values = {8000, 1234, 7, 5, 0x0B, 1, 0x86, 4, 3, 1, 96000, 6, 4, 24, 2, 37};
+    cfg.values = {8000, 1234, 7, 5, 0x0B, 1, 0x86, 4, 3, 1, 96000, 6, 4, 24, 2, 37,
+                  111, 7, 1, 2, 3, 0x83, 192, 6, 1};
     CHECK_EQ(static_cast<int>(cfg.values.size()), static_cast<int>(kCfgFieldCount));
 
     g_open_calls = 0;
     g_open_result = UAC_ERR_CONFIG;
-    jlongArray out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 42, &cfg, 100, 24);
+    jlongArray out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 42, &cfg, 100);
     CHECK(out != nullptr);
     CHECK_EQ(g_open_calls, 1);
     CHECK_EQ(g_open_fd, 42);
@@ -325,6 +387,15 @@ TEST(Open_HandsEveryConfigFieldToItsStructMember) {
     CHECK_EQ(c.frame_bytes, 24);
     CHECK_EQ(c.domain, 2);
     CHECK_EQ(c.max_inflight_ms, 37);
+    CHECK_EQ(c.post_select_delay_ms, 111);
+    CHECK_EQ(c.set_interface_attempts, 7);
+    CHECK_EQ(c.force_alt0_bounce, 1);
+    CHECK_EQ(c.capture_interface_number, 2);
+    CHECK_EQ(c.capture_alt_setting, 3);
+    CHECK_EQ(c.capture_endpoint_address, 0x83);
+    CHECK_EQ(c.capture_max_packet_size, 192);
+    CHECK_EQ(c.capture_bytes_per_frame, 6);
+    CHECK_EQ(c.answering_permitted, 1);
     CHECK(c.available == &RingAvailable);
     CHECK(c.pull == &RingPull);
     CHECK(c.source_user != nullptr);
@@ -333,19 +404,57 @@ TEST(Open_HandsEveryConfigFieldToItsStructMember) {
 
 TEST(Open_ThereIsNoSpeedPositionInTheConfigArray) {
     // The array has one position per member the transport reads; the first is the packet rate.
-    CHECK_EQ(static_cast<int>(kCfgFieldCount), 16);
+    CHECK_EQ(static_cast<int>(kCfgFieldCount), 25);
     CHECK_EQ(static_cast<int>(kPacketRateHz), 0);
     CHECK_EQ(static_cast<int>(kMaxInflightMs), 15);
+    CHECK_EQ(static_cast<int>(kPostSelectDelayMs), 16);
+    CHECK_EQ(static_cast<int>(kAnsweringPermitted), 24);
+}
+
+TEST(Open_TheRingIsSizedFromTheStreamsFrameSize_AndARingOfTwoGibOrMoreIsRefused) {
+    _jintArray cfg;
+    cfg.values.assign(kCfgFieldCount, 1);
+    cfg.values[kFrameBytes] = 6;
+    g_open_calls = 0;
+    g_open_result = UAC_OK;
+    jlongArray out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 3, &cfg, 10);
+    CHECK(out != nullptr);
+    CHECK_EQ(g_open_calls, 1);
+    CHECK(out->values[0] != 0);
+    CHECK_EQ(out->values[1], static_cast<jlong>(UAC_OK));
+    auto* buffer = static_cast<_jbyteBuffer*>(Java_io_github_magosvox_libuac_android_UacNative_nativeRingBuffer(&g_env, nullptr, out->values[0]));
+    CHECK_EQ(buffer->capacity, INT64_C(60));  // ten frames of the stream's six bytes
+    delete buffer;
+    Java_io_github_magosvox_libuac_android_UacNative_nativeFree(&g_env, nullptr, out->values[0]);
+    delete out;
+    g_open_result = UAC_ERR_CONFIG;
+
+    // 2^31 bytes exactly, and more, are refused before the stream is touched; the largest ring below it is not
+    // tried (it would allocate it).
+    g_open_calls = 0;
+    for (jlong frames : {(INT64_C(1) << 31) / 6 + 1, INT64_C(1) << 40}) {
+        out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 3, &cfg, frames);
+        CHECK(out != nullptr);
+        CHECK_EQ(out->values[0], 0);
+        CHECK_EQ(out->values[1], static_cast<jlong>(UAC_ERR_CONFIG));
+        delete out;
+    }
+    cfg.values[kFrameBytes] = 8;
+    out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 3, &cfg, INT64_C(1) << 28);  // 2^31 bytes
+    CHECK_EQ(out->values[1], static_cast<jlong>(UAC_ERR_CONFIG));
+    delete out;
+    CHECK_EQ(g_open_calls, 0);
 }
 
 TEST(Open_AFailedSelectCarriesTheErrnoTheAttemptsAndTheTimeoutFlagInTheResult) {
     _jintArray cfg;
     cfg.values.assign(kCfgFieldCount, 1);
+    cfg.values[kFrameBytes] = 8;
     g_open_result = UAC_ERR_SET_INTERFACE;
     g_last_open_errno = 16;
     g_last_open_attempts = 5;
     g_last_open_timeout = 1;
-    jlongArray out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 42, &cfg, 100, 8);
+    jlongArray out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 42, &cfg, 100);
     CHECK(out != nullptr);
     CHECK_EQ(out->values[0], 0);
     CHECK_EQ(out->values[1], static_cast<jlong>(UAC_ERR_SET_INTERFACE));
@@ -356,7 +465,7 @@ TEST(Open_AFailedSelectCarriesTheErrnoTheAttemptsAndTheTimeoutFlagInTheResult) {
 
     // Any other refusal reports zeros: the diagnostics belong to a refused select only.
     g_open_result = UAC_ERR_CONFIG;
-    out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 42, &cfg, 100, 8);
+    out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 42, &cfg, 100);
     CHECK(out != nullptr);
     CHECK_EQ(out->values[1], static_cast<jlong>(UAC_ERR_CONFIG));
     CHECK_EQ(out->values[2], 0);
@@ -371,9 +480,10 @@ TEST(Open_PassesDiscoveryPermissionThroughAsGiven) {
     for (int permitted : {0, 1}) {
         _jintArray cfg;
         cfg.values.assign(kCfgFieldCount, 1);
+        cfg.values[kFrameBytes] = 8;
         cfg.values[kFeedbackDiscoveryPermitted] = permitted;
         g_open_result = UAC_ERR_CONFIG;
-        delete Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 3, &cfg, 10, 8);
+        delete Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 3, &cfg, 10);
         CHECK_EQ(g_open_config.feedback_discovery_permitted, permitted);
     }
 }
@@ -447,13 +557,13 @@ TEST(Control_SetDopMarkerPassesTheParityAndReturnsItsStatus) {
     g_marker_result = UAC_OK;
 }
 
-TEST(Counters_AllThirtyTwoAreCopiedInStructOrder) {
+TEST(Counters_AllThirtyThreeAreCopiedInStructOrder) {
     Handle h;
     h.stream = kFakeStream;
     jlongArray out = Java_io_github_magosvox_libuac_android_UacNative_nativeCounters(&g_env, nullptr, H(&h));
     CHECK(out != nullptr);
-    CHECK_EQ(static_cast<int>(out->values.size()), 32);
-    CHECK_EQ(kCounterCount, static_cast<size_t>(32));
+    CHECK_EQ(static_cast<int>(out->values.size()), 33);
+    CHECK_EQ(kCounterCount, static_cast<size_t>(33));
 #define SLOT(name) CHECK_EQ(out->values[(offsetof(uac_stream_counters, name) - offsetof(uac_stream_counters, last_packet_bytes)) / 8], \
                             1000 + static_cast<jlong>((offsetof(uac_stream_counters, name) - offsetof(uac_stream_counters, last_packet_bytes)) / 8))
     SLOT(last_packet_bytes); SLOT(bytes_written); SLOT(frames_written); SLOT(write_count); SLOT(feedback_submitted);
@@ -462,7 +572,7 @@ TEST(Counters_AllThirtyTwoAreCopiedInStructOrder) {
     SLOT(max_reap_ns); SLOT(max_submit_ns); SLOT(total_reap_ns); SLOT(backpressure_events); SLOT(feedback_trusted);
     SLOT(feedback_convergence); SLOT(feedback_deviation_ppm); SLOT(drain_timeouts); SLOT(iso_frame_errors);
     SLOT(feedback_width_arrived); SLOT(feedback_shift); SLOT(feedback_discovery); SLOT(packet_clamps);
-    SLOT(submit_failures); SLOT(device_lost); SLOT(last_submit_errno);
+    SLOT(submit_failures); SLOT(device_lost); SLOT(last_submit_errno); SLOT(answering_cause);
 #undef SLOT
     // pause_silence_frames follows underrun_silence_frames; seek and graceful follow it; max_reap_ns follows those.
     CHECK_EQ(out->values[12], 1012);
@@ -471,15 +581,17 @@ TEST(Counters_AllThirtyTwoAreCopiedInStructOrder) {
     CHECK_EQ(out->values[15], 1015);
     CHECK_EQ(out->values[16], 1016);
     CHECK_EQ(out->values[31], 1031);
+    CHECK_EQ(out->values[32], 1032);  // answering_cause is the last
     delete out;
 }
 
 TEST(Open_ReportsTheTransportsRefusalAndNeverHandsOutAHandle) {
     _jintArray cfg;
     cfg.values.assign(kCfgFieldCount, 1);
+    cfg.values[kFrameBytes] = 8;
     for (uac_status status : {UAC_ERR_STATE, UAC_ERR_DUP, UAC_ERR_ALLOC, UAC_ERR_THREAD}) {
         g_open_result = status;
-        jlongArray out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 3, &cfg, 10, 8);
+        jlongArray out = Java_io_github_magosvox_libuac_android_UacNative_nativeOpen(&g_env, nullptr, 3, &cfg, 10);
         CHECK(out != nullptr);
         CHECK_EQ(out->values[0], 0);
         CHECK_EQ(out->values[1], static_cast<jlong>(status));
@@ -593,4 +705,174 @@ TEST(Ring_ConcurrentWithWideFramesAndASmallRing) {
     CHECK_EQ(r.over_report, 0);
     CHECK_EQ(r.over_pull, 0);
     CHECK_EQ(r.room_errors, 0);
+}
+
+// --------------------------------------------------------------------------------------------------------
+// The control calls and readouts that pass straight to the stream, and the DoP write.
+// --------------------------------------------------------------------------------------------------------
+
+#define NATIVE(name) Java_io_github_magosvox_libuac_android_UacNative_##name
+
+TEST(Control_PauseStateAndTheSilenceSettersReachTheStreamWithTheirArgumentsAndStatus) {
+    Handle h;
+    h.stream = kFakeStream;
+    g_control_result = UAC_OK;
+    g_last_stream = nullptr;
+    CHECK_EQ(NATIVE(nativeSetPauseState)(&g_env, nullptr, H(&h), 1), static_cast<jint>(UAC_OK));
+    CHECK(g_last_stream == kFakeStream);
+    CHECK_EQ(g_last_pause_state, 1);
+    CHECK_EQ(NATIVE(nativeSetPauseState)(&g_env, nullptr, H(&h), 0), static_cast<jint>(UAC_OK));
+    CHECK_EQ(g_last_pause_state, 0);
+    CHECK_EQ(NATIVE(nativeSetSilenceByte)(&g_env, nullptr, H(&h), 0x69), static_cast<jint>(UAC_OK));
+    CHECK_EQ(g_last_silence_byte, 0x69);
+
+    g_control_result = UAC_ERR_STATE;
+    CHECK_EQ(NATIVE(nativeSetPauseState)(&g_env, nullptr, H(&h), 1), static_cast<jint>(UAC_ERR_STATE));
+    CHECK_EQ(NATIVE(nativeSetSilenceByte)(&g_env, nullptr, H(&h), 1), static_cast<jint>(UAC_ERR_STATE));
+    CHECK_EQ(NATIVE(nativeRequestTail)(&g_env, nullptr, H(&h)), static_cast<jint>(UAC_ERR_STATE));
+    g_control_result = UAC_OK;
+    CHECK_EQ(NATIVE(nativeRequestTail)(&g_env, nullptr, H(&h)), static_cast<jint>(UAC_OK));
+    CHECK_EQ(g_tail_requests, 2);
+    g_tail_complete_value = 1;
+    CHECK_EQ(NATIVE(nativeTailComplete)(&g_env, nullptr, H(&h)), 1);
+    g_tail_complete_value = 0;
+    CHECK_EQ(NATIVE(nativeTailComplete)(&g_env, nullptr, H(&h)), 0);
+}
+
+TEST(Control_TheIdlePatternIsHandedOverAsBytes_ANullOrEmptyArrayClearsIt) {
+    Handle h;
+    h.stream = kFakeStream;
+    g_control_result = UAC_OK;
+    _jbyteArray pattern;
+    pattern.values = {0x05, static_cast<jbyte>(0x96), static_cast<jbyte>(0xFA), static_cast<jbyte>(0x80)};
+    g_pattern_calls = 0;
+    CHECK_EQ(NATIVE(nativeSetSilencePattern)(&g_env, nullptr, H(&h), &pattern), static_cast<jint>(UAC_OK));
+    CHECK_EQ(g_pattern_calls, 1);
+    CHECK_EQ(g_last_pattern_len, 4);
+    CHECK((g_last_pattern == std::vector<uint8_t>{0x05, 0x96, 0xFA, 0x80}));  // bytes, not signed values
+    CHECK_EQ(NATIVE(nativeSetSilencePattern)(&g_env, nullptr, H(&h), nullptr), static_cast<jint>(UAC_OK));
+    CHECK_EQ(g_last_pattern_len, 0);
+    CHECK(g_last_pattern_null);
+    _jbyteArray empty;
+    CHECK_EQ(NATIVE(nativeSetSilencePattern)(&g_env, nullptr, H(&h), &empty), static_cast<jint>(UAC_OK));
+    CHECK_EQ(g_last_pattern_len, 0);
+    CHECK(g_last_pattern_null);
+    g_control_result = UAC_ERR_CONFIG;
+    CHECK_EQ(NATIVE(nativeSetSilencePattern)(&g_env, nullptr, H(&h), &pattern), static_cast<jint>(UAC_ERR_CONFIG));
+    g_control_result = UAC_OK;
+}
+
+TEST(Readouts_TheFourPassThroughAsTheStreamReportsThem) {
+    Handle h;
+    h.stream = kFakeStream;
+    CHECK_EQ(NATIVE(nativePipelineBytes)(&g_env, nullptr, H(&h)), static_cast<jlong>(11));
+    CHECK_EQ(NATIVE(nativeInflightSourceBytes)(&g_env, nullptr, H(&h)), static_cast<jlong>(22));
+    CHECK_EQ(NATIVE(nativeInflightUrbs)(&g_env, nullptr, H(&h)), 33);
+    CHECK_EQ(NATIVE(nativeCompletedSourceBytes)(&g_env, nullptr, H(&h)), static_cast<jlong>(44));
+}
+
+namespace {
+// A stereo DoP ring: 6-byte frames, a source of 4 raw bytes a frame, 0..n raw bytes numbered from `first`.
+struct DopRing {
+    TestRing ring;
+    _jbyteArray src;
+    explicit DopRing(int64_t capacity) : ring(capacity, 6) {
+        ring.handle.stream = kFakeStream;
+        g_pack_calls.clear();
+        g_packed_total = 0;
+        g_pack_fail_on_call = -1;
+        g_pack_frame_bytes = 6;
+    }
+    void Source(size_t bytes) {
+        src.values.resize(bytes);
+        for (size_t i = 0; i < bytes; i++) src.values[i] = static_cast<jbyte>(i);
+    }
+    jint Write(jint offset, jint frames, bool reverse = false) {
+        return NATIVE(nativeRingWriteDop)(&g_env, nullptr, H(&ring.handle), &src, offset, frames, reverse ? 1 : 0);
+    }
+    int64_t Head() const { return ring.handle.ring.head.load(); }
+};
+}  // namespace
+
+TEST(RingWriteDop_PacksOnlyTheFramesTheRingHasRoomFor_AndPublishesThemItself) {
+    DopRing d(4);
+    d.Source(6 * 4);
+    CHECK_EQ(d.Write(0, 6), 4);  // asked for six: the room is four
+    CHECK_EQ(d.Head(), 4);
+    CHECK_EQ(RingAvailable(&d.ring.ring()), 4);
+    CHECK_EQ(g_pack_calls.size(), static_cast<size_t>(1));
+    CHECK_EQ(g_pack_calls[0].frames, 4);  // the marker advances by the frames taken, not the frames offered
+    CHECK_EQ(g_packed_total, 4);
+    for (int f = 0; f < 4; f++) CHECK_EQ(static_cast<int>(d.ring.storage[static_cast<size_t>(f) * 6]), 0xA0 + f);
+    CHECK_EQ(d.Write(0, 3), 0);  // full: nothing is packed, nothing moves
+    CHECK_EQ(g_pack_calls.size(), static_cast<size_t>(1));
+    CHECK_EQ(d.Head(), 4);
+    CHECK_EQ(g_packed_total, 4);
+}
+
+TEST(RingWriteDop_AWriteAcrossTheEndOfTheRingPacksInTwoRuns_StartingAtTheOffset) {
+    DopRing d(5);
+    d.Source(64);
+    CHECK_EQ(d.Write(0, 3), 3);
+    std::vector<uint8_t> sink(3 * 6);
+    RingPull(&d.ring.ring(), sink.data(), 3);  // head 3, tail 3: the next write starts at slot 3
+    g_pack_calls.clear();
+    CHECK_EQ(d.Write(8, 4, true), 4);          // slots 3, 4 then 0, 1; two frames of raw bytes are 4 bytes each
+    CHECK_EQ(g_pack_calls.size(), static_cast<size_t>(2));
+    CHECK_EQ(g_pack_calls[0].frames, 2);
+    CHECK_EQ(g_pack_calls[1].frames, 2);
+    CHECK_EQ(g_pack_calls[0].first_raw_byte, 8);   // offset 8
+    CHECK_EQ(g_pack_calls[1].first_raw_byte, 16);  // 8 + two frames of 4 raw bytes
+    CHECK_EQ(g_pack_calls[0].reverse, 1);
+    CHECK_EQ(g_pack_calls[1].reverse, 1);
+    CHECK(g_pack_calls[0].out == d.ring.storage.data() + 3 * 6);
+    CHECK(g_pack_calls[1].out == d.ring.storage.data());
+    CHECK_EQ(d.Head(), 7);
+    CHECK_EQ(g_packed_total, 7);
+}
+
+TEST(RingWriteDop_ARefusedPackPublishesNothing) {
+    DopRing d(8);
+    d.Source(64);
+    g_pack_fail_on_call = 0;
+    CHECK_EQ(d.Write(0, 3), -1);
+    CHECK_EQ(d.Head(), 0);
+    DopRing wrap(4);
+    wrap.Source(64);
+    CHECK_EQ(wrap.Write(0, 3), 3);
+    std::vector<uint8_t> sink(3 * 6);
+    RingPull(&wrap.ring.ring(), sink.data(), 3);
+    g_pack_calls.clear();
+    g_pack_fail_on_call = 1;  // the second run of a wrapped write fails
+    CHECK_EQ(wrap.Write(0, 3), -1);
+    CHECK_EQ(wrap.Head(), 3);  // the first run was packed but never published
+}
+
+TEST(RingWriteDop_RefusesWhatItCannotRead) {
+    DopRing d(8);
+    d.Source(4 * 4);  // four frames of raw bytes
+    CHECK_EQ(d.Write(0, 5), -1);   // five frames of raw bytes are more than the array holds
+    CHECK_EQ(d.Write(1, 4), -1);   // starting a byte in, the fourth frame runs past the end
+    CHECK_EQ(d.Write(-1, 1), -1);
+    CHECK_EQ(d.Write(0, -1), -1);
+    CHECK_EQ(NATIVE(nativeRingWriteDop)(&g_env, nullptr, H(&d.ring.handle), nullptr, 0, 1, 0), -1);
+    CHECK_EQ(d.Write(0, 4), 4);    // exactly what the array holds
+    CHECK_EQ(d.Write(16, 0), 0);   // nothing asked, at the very end
+    CHECK_EQ(g_pack_calls.size(), static_cast<size_t>(1));
+    TestRing odd(8, 8);            // 8-byte frames are not 3 bytes a channel
+    odd.handle.stream = kFakeStream;
+    CHECK_EQ(NATIVE(nativeRingWriteDop)(&g_env, nullptr, H(&odd.handle), &d.src, 0, 1, 0), -1);
+}
+
+TEST(RingWriteDop_FlushResetsTheHeadItAdvancedItself) {
+    DopRing d(8);
+    d.Source(64);
+    CHECK_EQ(d.Write(0, 5), 5);
+    g_flush_calls = 0;
+    g_flush_result = UAC_OK;
+    CHECK_EQ(NATIVE(nativeFlush)(&g_env, nullptr, H(&d.ring.handle)), static_cast<jint>(UAC_OK));
+    CHECK_EQ(d.Head(), 0);
+    CHECK_EQ(Tail(&d.ring.handle), 0);
+    CHECK_EQ(d.Write(0, 2), 2);
+    CHECK_EQ(d.Head(), 2);
 }

@@ -29,7 +29,7 @@ public enum class UacStatus {
     /** The worker thread could not be created. */
     THREAD,
 
-    /** [UacStream.stop], [UacStream.pause] or [UacStream.flush]: in-flight URBs did not drain. Their slots are retained; [UacStream.close] releases them. */
+    /** [UacStream.stop], [UacStream.pause] or [UacStream.flush]: in-flight URBs did not drain. [UacStream.close] moves any URB the kernel has not returned to the process-wide retained list (see the README, Lifecycle). */
     DRAIN,
 
     /** A code this version of the library does not know. */
@@ -53,7 +53,7 @@ public enum class UacStatus {
 
 /**
  * [UacStream.open] failed. When [status] is [UacStatus.SET_INTERFACE], [openErrno] is the errno of the
- * refused select, [attempts] the number of select attempts made (1 to 5), and [timeoutSeen] whether any
+ * refused select, [attempts] the number of select attempts made (1 to 5, the range [StreamPolicy.setInterfaceAttempts] is held to), and [timeoutSeen] whether any
  * request of that open timed out, the alternate-0 request included. Otherwise they are 0, 0 and false.
  * A caller that re-walks the open can decide from these.
  */

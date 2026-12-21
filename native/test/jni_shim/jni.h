@@ -18,7 +18,10 @@
 
 typedef int32_t jint;
 typedef int64_t jlong;
+typedef int8_t jbyte;
+typedef uint8_t jboolean;
 typedef jint jsize;
+#define JNI_ABORT 2
 
 struct _jobject {
     virtual ~_jobject() = default;
@@ -39,6 +42,11 @@ struct _jlongArray : _jarray {
 };
 typedef _jlongArray* jlongArray;
 
+struct _jbyteArray : _jarray {
+    std::vector<jbyte> values;
+};
+typedef _jbyteArray* jbyteArray;
+
 // What NewDirectByteBuffer hands back: the address and capacity it was given.
 struct _jbyteBuffer : _jobject {
     void* address = nullptr;
@@ -56,11 +64,18 @@ struct JNIEnv {
     }
     jsize GetArrayLength(jarray a) {
         if (auto* l = dynamic_cast<_jlongArray*>(a)) return static_cast<jsize>(l->values.size());
+        if (auto* b = dynamic_cast<_jbyteArray*>(a)) return static_cast<jsize>(b->values.size());
         return static_cast<jsize>(static_cast<_jintArray*>(a)->values.size());
     }
     void GetIntArrayRegion(jintArray a, jsize start, jsize len, jint* buf) {
         for (jsize i = 0; i < len; i++) buf[i] = a->values[static_cast<size_t>(start + i)];
     }
+    // The elements in place; the mode (JNI_ABORT: discard changes) makes no difference over plain heap storage.
+    jbyte* GetByteArrayElements(jbyteArray a, jboolean* is_copy) {
+        if (is_copy != nullptr) *is_copy = 0;
+        return a->values.data();
+    }
+    void ReleaseByteArrayElements(jbyteArray, jbyte*, jint) {}
     jobject NewDirectByteBuffer(void* address, jlong capacity) {
         auto* b = new _jbyteBuffer();
         b->address = address;

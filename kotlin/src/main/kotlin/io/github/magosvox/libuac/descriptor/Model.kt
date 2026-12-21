@@ -20,7 +20,47 @@ public data class UacConfiguration(
      * alt. Null when the bytes hold neither.
      */
     public val function: AudioFunction?,
+    /**
+     * One record per configuration descriptor, in order, read independently of [function]. The
+     * merged [function] does not depend on it.
+     */
+    public val scopes: List<ConfigurationScope> = emptyList(),
 )
+
+/**
+ * The audio structure of one configuration descriptor, read on its own and never merged with the
+ * others: the interface ranges its audio Interface Association Descriptors cover, its AudioControl
+ * interface numbers, and its AudioStreaming alts.
+ */
+public data class ConfigurationScope(
+    /** Interface ranges of the Interface Association Descriptors of audio class with `bLength` 8 or more. */
+    public val functionRanges: List<IntRange>,
+    /** Distinct AudioControl interface numbers. */
+    public val controlInterfaces: Set<Int>,
+    /** Every AudioStreaming alt, alt 0 and endpoint-less alts included, in descriptor order. */
+    public val streamingAlts: List<ScopeAlt>,
+) {
+    /** The alt at ([interfaceNumber], [altSetting]), or null when this configuration declares none. */
+    public fun alt(interfaceNumber: Int, altSetting: Int): ScopeAlt? =
+        streamingAlts.firstOrNull { it.interfaceNumber == interfaceNumber && it.altSetting == altSetting }
+}
+
+/**
+ * One AudioStreaming alt of a [ConfigurationScope]. [endpoints] are its isochronous endpoints.
+ * [channels] and [subslotBytes] are read only when the function is UAC2: [channels] is the last
+ * AS_GENERAL `bNrChannels` of 1..16 (descriptor of 16 bytes or more), [subslotBytes] the last
+ * Format Type I `bSubslotSize` of 1..8; each is 0 when no such descriptor was read.
+ */
+public data class ScopeAlt(
+    public val interfaceNumber: Int,
+    public val altSetting: Int,
+    public val endpoints: List<Endpoint>,
+    public val channels: Int,
+    public val subslotBytes: Int,
+) {
+    /** Subslot size times channel count; 0 when either was not read. */
+    public val frameBytes: Int get() = subslotBytes * channels
+}
 
 /**
  * The device descriptor fields, kept as data. Nothing in the library branches on them.

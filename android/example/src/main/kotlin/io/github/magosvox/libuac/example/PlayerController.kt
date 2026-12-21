@@ -7,6 +7,7 @@
 
 package io.github.magosvox.libuac.example
 
+import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.os.Process
@@ -27,14 +28,18 @@ import io.github.magosvox.libuac.descriptor.UacVersion
 import io.github.magosvox.libuac.descriptor.parseConfiguration
 import io.github.magosvox.libuac.descriptor.volumeFeatureUnit
 import io.github.magosvox.libuac.diagnostics.UacLogger
+import io.github.magosvox.libuac.plan.AnsweringCause
+import io.github.magosvox.libuac.plan.AnsweringWitness
 import io.github.magosvox.libuac.plan.FidelityPolicy
 import io.github.magosvox.libuac.plan.PlaybackPlan
 import io.github.magosvox.libuac.plan.PlaybackPlanResult
 import io.github.magosvox.libuac.plan.PlaybackRequest
 import io.github.magosvox.libuac.plan.RateSwitchMode
 import io.github.magosvox.libuac.plan.planPlayback
+import io.github.magosvox.libuac.plan.captureAltFor
 import io.github.magosvox.libuac.plan.rateSwitchMode
 import io.github.magosvox.libuac.plan.scanBaseline
+import io.github.magosvox.libuac.port.Clock
 import io.github.magosvox.libuac.port.PortSession
 import io.github.magosvox.libuac.volume.StallSuppressor
 import io.github.magosvox.libuac.volume.VolumeBalance
@@ -43,6 +48,7 @@ import io.github.magosvox.libuac.volume.VolumeController
 import io.github.magosvox.libuac.volume.VolumeRange
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.LockSupport
 
 /** What the example can play. */
 internal enum class Mode(val label: String, val rateHz: Int, val dop: Boolean) {
@@ -65,6 +71,12 @@ private val REWALK_WAITS_MS = listOf(100L, 300L)
  * classification (`ClassifySetInterfaceErrno` in `native/src/set_interface_retry.h`).
  */
 private val TRANSIENT_SELECT_ERRNOS = setOf(71, 4, 32, 5, 16, 28, 12)
+
+/** The most time a natural or requested end waits for the idle tail to be reaped before the close cancels the queue. */
+private const val TAIL_DEADLINE_MS = 50L
+
+/** The poll interval while waiting for the tail. */
+private const val TAIL_PARK_NANOS = 1_000_000L
 
 /** A plan with the clock facts the open sequence needs. */
 private class Prepared(
@@ -106,7 +118,15 @@ internal class PlayerController(
     // Per connection, set when the device is attached (the first plan). A stream does not change the scan baseline;
     // the refused set grows when a clock probe is refused.
     private val refused = mutableSetOf<Int>()  // rates this connection's clock refused a probe for
-    private var claimedInterface: Int? = null
+    // Claims, as indices into the device's interface list: every alternate setting of an interface is its own
+    // entry with the same id, and the claim loop walks them all.
+    private val claimedInterfaces = mutableListOf<Int>()
+    private val captureClaimedInterfaces = mutableListOf<Int>()
+    private var claimedPlaybackId = -1
+    private var captureClaimRefused = false
+    private var claimedCaptureId = -1  // the capture interface the claim loop tried for, or -1 when it tried none
+    private var answeringCaptureAlt: AnsweringWitness.CaptureAlt? = null  // set only while the capture claim holds
+    private var answeringCause = AnsweringCause.OFF  // the caller's own outcome; the transport reports the rest
     private var pendingSeek: Int? = null  // a seek asked for while paused, run after resume
     private var scanned = false
     private var scanRange: RateRange? = null
@@ -226,22 +246,110 @@ internal class PlayerController(
         if (stream != null) return true
         val found = prepare(mode) ?: return false
         if (volume == null) volume = bindVolume(found.function)
-        val interfaceNumber = found.plan.interfaceNumber
-        if (!port.claimInterface(interfaceNumber, true)) {
-            log("claim of interface $interfaceNumber failed")
-            return false
-        }
-        claimedInterface = interfaceNumber
+        if (!claimAudioInterfaces(found.plan)) return false
         var opened = false
         try {
             opened = openClaimed(mode, found)
         } finally {
-            if (!opened) {
-                claimedInterface?.let { port.releaseInterface(it) }
-                claimedInterface = null
-            }
+            if (!opened) releaseClaims()
         }
         return opened
+    }
+
+    /** The capture alternate for [plan] and the capture interface the claim loop should try for, or -1 and null. */
+    private fun captureTarget(plan: PlaybackPlan): Pair<Int, AnsweringWitness.CaptureAlt?> {
+        val source = plan.answering as? AnsweringWitness.Source ?: return -1 to null
+        val alt = source.captureAltFor(plan.sampleRateHz, plan.packetRateHz) ?: return -1 to null
+        return source.captureInterface to alt
+    }
+
+    /**
+     * Sets [answeringCaptureAlt] and [answeringCause] for [plan] from what is claimed now: an answering source
+     * whose window no capture alternate holds is CAPACITY_MISS, and one whose capture claim did not hold is
+     * CLAIM_REFUSED. Either only means the stream is not armed.
+     */
+    private fun settleAnswering(plan: PlaybackPlan) {
+        val source = plan.answering as? AnsweringWitness.Source
+        val (_, alt) = captureTarget(plan)
+        answeringCaptureAlt = null
+        answeringCause = AnsweringCause.OFF
+        if (source != null && alt == null) {
+            answeringCause = AnsweringCause.CAPACITY_MISS
+        } else if (alt != null) {
+            if (captureClaimedInterfaces.isNotEmpty() && !captureClaimRefused) {
+                answeringCaptureAlt = alt
+            } else {
+                answeringCause = AnsweringCause.CLAIM_REFUSED
+            }
+        }
+    }
+
+    /**
+     * Claims the plan's AudioStreaming interface and, when the plan has an answering source and a capture
+     * alternate that holds the window at this rate, the capture AudioStreaming interface too, both forced, in
+     * one walk over the device's interface list. The capture claim never fails the open: a refusal only
+     * leaves the stream not armed. Returns false when the playback interface could not be claimed.
+     */
+    private fun claimAudioInterfaces(plan: PlaybackPlan): Boolean {
+        claimedInterfaces.clear()
+        captureClaimedInterfaces.clear()
+        val (captureId, _) = captureTarget(plan)
+        captureClaimRefused = false
+        for (i in 0 until device.interfaceCount) {
+            val iface = device.getInterface(i)
+            val isAudioStreaming = iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO && iface.interfaceSubclass == 0x02
+            val isPlayback = isAudioStreaming && iface.id == plan.interfaceNumber
+            val isCapture = isAudioStreaming && iface.id == captureId
+            if (!isPlayback && !isCapture) continue
+            val claimed = connection.claimInterface(iface, true)
+            log("claim of interface ${iface.id} (alt ${iface.alternateSetting}): $claimed")
+            if (isPlayback) {
+                if (claimed) claimedInterfaces.add(i)
+            } else if (claimed) {
+                captureClaimedInterfaces.add(i)
+            } else {
+                captureClaimRefused = true
+            }
+        }
+        claimedPlaybackId = plan.interfaceNumber
+        claimedCaptureId = captureId
+        settleAnswering(plan)
+        if (claimedInterfaces.isEmpty()) {
+            log("claim of interface ${plan.interfaceNumber} failed")
+            releaseClaims()
+            return false
+        }
+        return true
+    }
+
+    /**
+     * After a re-plan: when the new plan names the same playback and capture interfaces, the claims stay and only
+     * the capture alternate is resolved again for the new rate; otherwise they are released and claimed anew.
+     */
+    private fun reclaimForPlan(plan: PlaybackPlan): Boolean {
+        if (plan.interfaceNumber == claimedPlaybackId && captureTarget(plan).first == claimedCaptureId) {
+            settleAnswering(plan)
+            return true
+        }
+        releaseClaims()
+        return claimAudioInterfaces(plan)
+    }
+
+    /** Releases every claim, after the stream is closed. Never claims again. */
+    private fun releaseClaims() {
+        for (i in claimedInterfaces + captureClaimedInterfaces) {
+            try {
+                connection.releaseInterface(device.getInterface(i))
+            } catch (e: Exception) {
+                log("release of interface index $i failed: $e")
+            }
+        }
+        claimedInterfaces.clear()
+        captureClaimedInterfaces.clear()
+        claimedPlaybackId = -1
+        claimedCaptureId = -1
+        captureClaimRefused = false
+        answeringCaptureAlt = null
     }
 
     private fun openClaimed(mode: Mode, found: Prepared): Boolean {
@@ -255,21 +363,17 @@ internal class PlayerController(
                 refused.add(plan.sampleRateHz)
                 plan = planOnce(mode, found.scanRateHz) ?: return false
                 clock = plan.clock
-                if (plan.interfaceNumber != claimedInterface) {
-                    // The baseline plan uses another interface: release the first claim and claim the new one.
-                    claimedInterface?.let { port.releaseInterface(it) }
-                    claimedInterface = null
-                    if (!port.claimInterface(plan.interfaceNumber, true)) {
-                        log("claim of interface ${plan.interfaceNumber} failed")
-                        return false
-                    }
-                    claimedInterface = plan.interfaceNumber
-                    Thread.sleep(PRE_OPEN_SETTLE_MS)
-                }
+                // The baseline plan may use other interfaces: then the claims are redone, else only the
+                // capture alternate is resolved again for the new rate.
+                val interfacesChanged = plan.interfaceNumber != claimedPlaybackId || captureTarget(plan).first != claimedCaptureId
+                if (!reclaimForPlan(plan)) return false
+                if (interfacesChanged) Thread.sleep(PRE_OPEN_SETTLE_MS)
                 log("re-planned at the baseline ${plan.sampleRateHz} Hz")
             }
         }
         val domain = if (mode.dop) SilenceDomain.DOP_MSB else SilenceDomain.PCM
+        // The three open settings keep their defaults.
+        val policy = StreamPolicy(domain, ringFrames = plan.sampleRateHz / 4)
         var opened: UacStream? = null
         var rewalks = 0
         while (opened == null) {
@@ -283,12 +387,13 @@ internal class PlayerController(
                 discoveryPermitted = outcome.feedbackDiscoveryPermitted
             }
             try {
-                opened = UacStream.open(connection, plan, StreamPolicy(domain, ringFrames = plan.sampleRateHz / 4), discoveryPermitted)
-                log("open: ok (feedback discovery permitted: $discoveryPermitted)")
+                // The claim is not repeated on a re-walk.
+                opened = UacStream.open(connection, plan, policy, discoveryPermitted, captureAlt = answeringCaptureAlt)
+                log("open: ok (feedback discovery permitted: $discoveryPermitted, answering ${answeringReport(opened)})")
             } catch (e: UacOpenException) {
                 log("open failed: ${e.status}, errno ${e.openErrno}, attempts ${e.attempts}, timeout seen ${e.timeoutSeen}")
                 val again = e.status == UacStatus.SET_INTERFACE && e.openErrno in TRANSIENT_SELECT_ERRNOS &&
-                    !e.timeoutSeen && rewalks < REWALK_WAITS_MS.size
+                    !e.timeoutSeen && policy.setInterfaceAttempts > 1 && rewalks < REWALK_WAITS_MS.size
                 if (!again) return false
                 log("re-walking the open after ${REWALK_WAITS_MS[rewalks]} ms")
                 Thread.sleep(REWALK_WAITS_MS[rewalks])
@@ -310,6 +415,12 @@ internal class PlayerController(
         stream = opened
         feeder = Feeder(opened, mode)
         return true
+    }
+
+    /** The answering cause: the transport's when it is not OFF, else the caller's own (CAPACITY_MISS, CLAIM_REFUSED). */
+    private fun answeringReport(s: UacStream): AnsweringCause {
+        val transport = s.counters().answeringCause
+        return if (transport != AnsweringCause.OFF) transport else answeringCause
     }
 
     /** Fills the ring, starts the worker and raises its priority. Control thread. */
@@ -388,46 +499,31 @@ internal class PlayerController(
     }
 
     /**
-     * Stop on request: the writer stops, the ring is flushed (the queue plays out and the DoP idle is realigned),
-     * then the worker is stopped after its idle tail, which is counted as seek silence. The alternate setting stays
-     * selected. Streaming does not start again on this stream: close and free it. Control thread.
+     * Ends the stream: the writer stops, a stop on request ([stopRequested]) flushes the ring so the idle tail
+     * reaches the bus (a natural end never flushes), the idle tail is requested and waited for against a 50 ms
+     * wall-clock deadline in 1 ms parks, then close, free, and the claims are released. A stream that never
+     * started has no tail. Control thread.
      */
-    fun stop() {
+    fun end(stopRequested: Boolean = true) {
         val s = stream ?: return
-        if (!started) return
         feeder?.halt()
         pendingSeek = null
-        if (paused && s.resume() == UacStatus.OK) paused = false
-        log("flush: ${s.flush()}")
-        val status = s.stop()
-        started = false
-        log("stop: $status")
-    }
-
-    /**
-     * Ends the stream on request: the writer stops, the ring is flushed (the queue plays out), stop sends its idle
-     * tail (counted as seek silence), then close, free, and the claim is released. Control thread.
-     */
-    fun end() {
-        val s = stream ?: return
         if (started) {
-            feeder?.halt()
-            pendingSeek = null
-            if (paused && s.resume() == UacStatus.OK) paused = false
-            log("flush: ${s.flush()}")
-            val status = s.stop()
+            if (stopRequested) log("flush: ${s.flush()}")
+            log("tail request: ${s.requestTail()}")
+            val deadline = Clock.SYSTEM.nowMs() + TAIL_DEADLINE_MS
+            while (!s.tailComplete() && Clock.SYSTEM.nowMs() < deadline) LockSupport.parkNanos(TAIL_PARK_NANOS)
+            log("tail: ${if (s.tailComplete()) "complete" else "timeout"}")
             started = false
-            log("stop: $status")
         }
         s.close()
         log("close: ok")
         s.free()
         log("free: ok")
-        releaseClaim()
+        releaseClaims()
         stream = null
         feeder = null
         paused = false
-        pendingSeek = null
     }
 
     /**
@@ -441,17 +537,12 @@ internal class PlayerController(
         log("close: ok")
         s.free()
         log("free: ok")
-        releaseClaim()
+        releaseClaims()
         started = false
         paused = false
         stream = null
         feeder = null
         pendingSeek = null
-    }
-
-    private fun releaseClaim() {
-        claimedInterface?.let { port.releaseInterface(it) }
-        claimedInterface = null
     }
 
     /** open, start, pause, resume, stop, close, free on the current selection. Control thread. */
@@ -471,10 +562,7 @@ internal class PlayerController(
         resume()
         onStateChanged()
         Thread.sleep(1_000)
-        log("sequence: stop")
-        stop()
-        onStateChanged()
-        log("sequence: close and free")
+        log("sequence: end")
         end()
         log("sequence: done")
     }

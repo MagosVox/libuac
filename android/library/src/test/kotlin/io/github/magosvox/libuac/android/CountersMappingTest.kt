@@ -7,6 +7,7 @@
 
 package io.github.magosvox.libuac.android
 
+import io.github.magosvox.libuac.plan.AnsweringCause
 import kotlin.reflect.full.primaryConstructor
 import kotlin.reflect.full.memberProperties
 import org.junit.Test
@@ -19,10 +20,51 @@ class CountersMappingTest {
     private val propertyNames: List<String> = UacCounters::class.primaryConstructor!!.parameters.map { it.name!! }
 
     @Test
-    fun theHeaderStructHasThirtyTwoCounters() {
-        assertEquals(32, NativeSources.counterNames.size)
+    fun theHeaderStructHasThirtyThreeCounters() {
+        assertEquals(33, NativeSources.counterNames.size)
         assertEquals(UacCounters.COUNT, NativeSources.counterNames.size)
-        assertTrue(NativeSources.jni.contains("kCounterCount = 32"))
+        assertTrue(NativeSources.jni.contains("kCounterCount = 33"))
+    }
+
+    @Test
+    fun theAnsweringCauseIsTheLastSlot() {
+        assertEquals("answering_cause", NativeSources.counterNames.last())
+        assertEquals("last_submit_errno", NativeSources.counterNames[NativeSources.counterNames.size - 2])
+        assertEquals("answeringCause", propertyNames.last())
+        val v = LongArray(UacCounters.COUNT)
+        v[UacCounters.COUNT - 1] = 4
+        v[UacCounters.COUNT - 2] = 19
+        val c = UacCounters.fromArray(v)
+        assertEquals(AnsweringCause.SUBMIT_REFUSED, c.answeringCause)
+        assertEquals(19L, c.lastSubmitErrno)
+    }
+
+    @Test
+    fun theCauseSlotDecodesZeroToFourAndEverythingElseAsOff() {
+        val expected = mapOf(
+            0L to AnsweringCause.OFF, 1L to AnsweringCause.ARMED, 2L to AnsweringCause.ALT_REFUSED,
+            3L to AnsweringCause.ALLOC_FAILED, 4L to AnsweringCause.SUBMIT_REFUSED,
+            5L to AnsweringCause.OFF, -1L to AnsweringCause.OFF, 99L to AnsweringCause.OFF,
+        )
+        for ((code, cause) in expected) {
+            val v = LongArray(UacCounters.COUNT)
+            v[UacCounters.COUNT - 1] = code
+            assertEquals(cause, UacCounters.fromArray(v).answeringCause, "slot value $code")
+        }
+    }
+
+    @Test
+    fun theCauseDecodesZeroToFourAndEverythingElseAsOff() {
+        assertEquals(AnsweringCause.OFF, AnsweringCause.fromNative(0))
+        assertEquals(AnsweringCause.ARMED, AnsweringCause.fromNative(1))
+        assertEquals(AnsweringCause.ALT_REFUSED, AnsweringCause.fromNative(2))
+        assertEquals(AnsweringCause.ALLOC_FAILED, AnsweringCause.fromNative(3))
+        assertEquals(AnsweringCause.SUBMIT_REFUSED, AnsweringCause.fromNative(4))
+        for (code in listOf(-1, 5, 6, 100, Int.MAX_VALUE, Int.MIN_VALUE)) {
+            assertEquals(AnsweringCause.OFF, AnsweringCause.fromNative(code), "code $code")
+        }
+        // The two refusals the caller makes itself are never a native code.
+        assertEquals(7, AnsweringCause.entries.size)
     }
 
     @Test
@@ -36,8 +78,10 @@ class CountersMappingTest {
         val counters = UacCounters.fromArray(values)
         val byName = UacCounters::class.memberProperties.associateBy { it.name }
         propertyNames.forEachIndexed { i, name ->
+            if (name == "answeringCause") return@forEachIndexed  // decoded to an enum; covered below
             assertEquals(values[i], byName.getValue(name).get(counters) as Long, "slot $i ($name)")
         }
+        assertEquals(AnsweringCause.OFF, counters.answeringCause)  // 33007 is outside 0..4
     }
 
     @Test

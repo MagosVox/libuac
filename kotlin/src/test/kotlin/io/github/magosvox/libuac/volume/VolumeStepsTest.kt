@@ -123,7 +123,7 @@ class VolumeStepsTest {
     }
 
     @Test
-    fun `rocker delta re-snapped through clampAndSnap does not double-quantize (Forge World D)`() {
+    fun `rocker delta re-snapped through clampAndSnap does not double-quantize`() {
         val r = range(-60f, 0f, 0.5f)
         val n = 3
         var db = -30f

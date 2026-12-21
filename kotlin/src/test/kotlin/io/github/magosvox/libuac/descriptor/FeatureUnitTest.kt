@@ -98,7 +98,6 @@ class FeatureUnitTest {
 
     @Test
     fun `a length that does not divide into whole control runs is no Feature Unit`() {
-        // reference: FeatureUnitParser.kt:86-90 and 166-168
         val uac1 = Desc.featureUnit1(2, 1, 2, listOf(0x0003L, 0x0002L, 0x0002L))
         val padded1 = (uac1 + Desc.bytes(0)).also { it[0] = (uac1.size + 1).toByte() }
         val head1 = Desc.blob(Desc.acInterface(0), Desc.acHeader1(listOf(1)))
@@ -143,7 +142,7 @@ class FeatureUnitTest {
 
     @Test
     fun `a composite device is one function, the first AudioControl interface, and its unit is the first function's`() {
-        // reference: DescriptorScanner.kt:701-713,736. Both functions reuse the identifiers 1, 2 and 3.
+        // Both functions reuse the identifiers 1, 2 and 3.
         val raw = Desc.blob(uac1Function(0, 1, 1, fuVolume = true), uac1Function(2, 3, 1, fuVolume = false))
         val function = parseConfiguration(raw).function!!
         assertEquals(0, function.controlInterface)

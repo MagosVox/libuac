@@ -18,6 +18,7 @@ import io.github.magosvox.libuac.clock.admittedRates
 import io.github.magosvox.libuac.descriptor.AltFlag
 import io.github.magosvox.libuac.descriptor.AltFormat
 import io.github.magosvox.libuac.descriptor.AudioFunction
+import io.github.magosvox.libuac.descriptor.ConfigurationScope
 import io.github.magosvox.libuac.descriptor.EndpointPath
 import io.github.magosvox.libuac.descriptor.Feedback
 import io.github.magosvox.libuac.descriptor.SampleRates
@@ -114,6 +115,12 @@ public data class PlaybackPlan(
     public val sync: SyncType,
     /** The feedback endpoint of an asynchronous data endpoint, or null when it is paced nominally. */
     public val feedback: PlannedFeedback?,
+    /**
+     * The capture stream that answers an alt with no feedback endpoint of its own, or null unless
+     * the alt is UAC2, asynchronous and has none (see [AnsweringWitness]). A plan never carries both
+     * [feedback] and a witness.
+     */
+    public val answering: AnsweringWitness? = null,
     public val sampleRateHz: Int,
     public val channels: Int,
     public val subslotBytes: Int,
@@ -259,7 +266,7 @@ public fun planPlayback(
     for (stream in function.streams) {
         for (alt in stream.alts) {
             if (alt.isIdle) continue
-            when (val evaluated = evaluate(function, bcdUsb, stream.interfaceNumber, alt, request, uac2Rates, mode)) {
+            when (val evaluated = evaluate(function, configuration.scopes, bcdUsb, stream.interfaceNumber, alt, request, uac2Rates, mode)) {
                 is Evaluated.Pass -> candidates.add(evaluated.candidate)
                 is Evaluated.Reject -> if (evaluated.stage > bestStage) {
                     best = evaluated.reason
@@ -359,6 +366,7 @@ private fun inferSpeed(
 
 private fun evaluate(
     function: AudioFunction,
+    scopes: List<ConfigurationScope>,
     bcdUsb: Int,
     interfaceNumber: Int,
     alt: StreamAlt,
@@ -428,6 +436,12 @@ private fun evaluate(
         null
     }
 
+    val answering = if (uac2 && AltFlag.AsyncWithoutFeedback in path.flags) {
+        witnessAnswering(scopes, interfaceNumber, alt.altSetting, data.address, geometry.bInterval)
+    } else {
+        null
+    }
+
     val clock: ClockPlan = if (uac2) {
         Uac2ClockPlan(function, terminalLink!!, request.rateHz)
     } else {
@@ -446,6 +460,7 @@ private fun evaluate(
                 endpointAddress = data.address,
                 sync = data.syncType,
                 feedback = planned,
+                answering = answering,
                 sampleRateHz = request.rateHz,
                 channels = request.channels,
                 subslotBytes = format.subslotBytes,

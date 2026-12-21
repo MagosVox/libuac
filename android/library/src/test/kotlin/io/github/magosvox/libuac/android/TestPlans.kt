@@ -10,6 +10,7 @@ package io.github.magosvox.libuac.android
 import io.github.magosvox.libuac.clock.Uac1ClockPlan
 import io.github.magosvox.libuac.descriptor.SyncType
 import io.github.magosvox.libuac.geometry.UsbSpeed
+import io.github.magosvox.libuac.plan.AnsweringWitness
 import io.github.magosvox.libuac.plan.PlannedFeedback
 import io.github.magosvox.libuac.plan.PlaybackPlan
 
@@ -22,6 +23,7 @@ internal object TestPlans {
         subslotBytes: Int = 4,
         channels: Int = 2,
         rawData: Boolean = false,
+        answering: AnsweringWitness? = null,
     ): PlaybackPlan = PlaybackPlan(
         speed = speed,
         bInterval = 1,
@@ -32,6 +34,7 @@ internal object TestPlans {
         endpointAddress = 0x0B,
         sync = sync,
         feedback = feedback,
+        answering = answering,
         sampleRateHz = 96000,
         channels = channels,
         subslotBytes = subslotBytes,

@@ -15,8 +15,7 @@ import org.junit.Test
 /**
  * The set of sampling rates a UAC2 clock admits, from its RANGE answer: the 8000 to 6,000,000 Hz
  * band, the 64-rate cap on a stepped sub-range, the min-and-max reading of a step-less one, and
- * the fallback list when the query failed. Reference: DescriptorScanner.kt lines 1677-1750 and
- * UsbIsoMath.kt lines 159-163 and 188.
+ * the fallback list when the query failed.
  */
 class RateAdmissionTest {
 
