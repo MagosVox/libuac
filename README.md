@@ -3,7 +3,14 @@
 
 # libuac
 
-USB Audio Class 1 and 2 playback host library.
+<p align="center"><strong>The USB transport of <a href="https://github.com/MagosVox/VoxMachina">Vox Machina</a>, the premier bit-perfect engine on Android for USB DACs, freed for any player.</strong></p>
+
+<p align="center">UAC1 and UAC2. PCM, native DSD and DoP. Your app speaks to the DAC directly:
+no mixer, no resampler, no system volume, no AudioTrack. Android is left at the door.</p>
+
+<p align="center"><strong>Nothing is added. Nothing is taken. The bytes you write are the bytes the DAC receives.</strong></p>
+
+For those who would build their own player. Bring the decoder and the face; libuac carries the rest to the silicon.
 
 - **`kotlin/`**: the control plane. It parses descriptors, plans the stream, sets the clock, rate and Feature Unit volume, and switches rates. Plain JVM.
 - **`native/`**: the isochronous OUT transport over Linux usbfs, in C++17. It covers explicit feedback, implicit feedback from a capture interface, and DoP. Its one public header is `native/include/libuac/uac_stream.h`.
