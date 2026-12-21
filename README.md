@@ -22,7 +22,7 @@ What that gives you:
 
 - **Robust.** Every wait, retry and refusal is bounded and deliberate.
 - **It simply works.** The same sequence runs for every device.
-- **Proven in the field.** This is the behaviour Vox Machina plays with on real DACs, shipping on Google Play.
+- **Proven in the field.** This is the behaviour Vox Machina plays with on real DACs, shipping on Google Play; [the Concordance](https://voxmachina.audio/dossiers/) lists the DACs listeners have brought to it.
 - **No per-device quirk handling, by design.** There is no quirk table and none will be added. A device that Linux serves only through a quirk is a declared gap.
 
 License MPL-2.0 (`LICENSE`). The Gradle wrapper is Apache-2.0 (`NOTICE`). The library grew out of the USB audio code of [Vox Machina](https://github.com/MagosVox/VoxMachina), which does not depend on it.
