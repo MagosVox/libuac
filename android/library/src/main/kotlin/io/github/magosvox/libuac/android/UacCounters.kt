@@ -73,7 +73,7 @@ public data class UacCounters(
     public val lastSubmitErrno: Long,
     /**
      * Why the stream does or does not follow the device's capture stream. The meanings are in
-     * `uac_stream.h` and the README (Answering). The transport reports [AnsweringCause.OFF] through
+     * `uac_stream.h` and [io.github.magosvox.libuac.plan.AnsweringCause]. The transport reports [AnsweringCause.OFF] through
      * [AnsweringCause.SUBMIT_REFUSED] only; the caller's own refusals are not read from here.
      */
     public val answeringCause: AnsweringCause,

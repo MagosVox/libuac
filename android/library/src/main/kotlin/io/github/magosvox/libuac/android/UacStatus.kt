@@ -29,7 +29,7 @@ public enum class UacStatus {
     /** The worker thread could not be created. */
     THREAD,
 
-    /** [UacStream.stop], [UacStream.pause] or [UacStream.flush]: in-flight URBs did not drain. [UacStream.close] moves any URB the kernel has not returned to the process-wide retained list (see the README, Lifecycle). */
+    /** [UacStream.stop], [UacStream.pause] or [UacStream.flush]: in-flight URBs did not drain. [UacStream.close] moves any URB the kernel has not returned to the process-wide retained list (see the README, Rules). */
     DRAIN,
 
     /** A code this version of the library does not know. */

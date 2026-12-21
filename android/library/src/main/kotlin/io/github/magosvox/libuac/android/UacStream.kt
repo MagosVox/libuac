@@ -59,7 +59,7 @@ import kotlin.concurrent.write
  * releases the native handle; after it every other call except [free] and [workerTid] throws
  * [IllegalStateException]. The caller keeps its own interface claims and releases them after [free].
  *
- * A URB the kernel has not returned by [close] stays retained; see the README (Lifecycle) for what that does
+ * A URB the kernel has not returned by [close] stays retained; see the README (Rules) for what that does
  * to later streams.
  *
  * To end content cleanly: the source runs empty ([queuedFrames] is 0), [stop] plays out the queue and then
@@ -187,7 +187,7 @@ public class UacStream private constructor(
      * [UacCounters.seekSilenceFrames]) until the ring holds more than 50 ms again. It holds [write] and
      * [setDopMarker] off for the whole drain. For DoP, call
      * [setDopMarker] first and then write the new position's frames. Returns [UacStatus.DRAIN] when the kernel did not return every URB
-     * ([close] moves any URB the kernel has not returned to the process-wide retained list; see the README, Lifecycle), [UacStatus.STATE] after [close].
+     * ([close] moves any URB the kernel has not returned to the process-wide retained list; see the README, Rules), [UacStatus.STATE] after [close].
      */
     public fun flush(): UacStatus = life.read {
         checkLive()
@@ -227,7 +227,7 @@ public class UacStream private constructor(
      * goes back to the source. The pause state decides only how idle fill is counted: as
      * [UacCounters.pauseSilenceFrames] while set, else as an underrun, whether or not the pulling is paused.
      * It waits for the queued URBs to play out, as [stop] does, and returns [UacStatus.DRAIN]
-     * when the kernel did not return them ([close] moves any URB the kernel has not returned to the process-wide retained list; see the README, Lifecycle; and the pause stays
+     * when the kernel did not return them ([close] moves any URB the kernel has not returned to the process-wide retained list; see the README, Rules; and the pause stays
      * in force). The worker keeps running and the ring keeps its frames. Returns [UacStatus.STATE] after [close].
      */
     public fun pause(): UacStatus = life.read {
@@ -310,7 +310,7 @@ public class UacStream private constructor(
 
     /**
      * Ends the worker after the idle tail and plays out the queued audio. Returns [UacStatus.DRAIN] when the
-     * kernel did not return every URB; [close] moves any URB the kernel has not returned to the process-wide retained list (see the README, Lifecycle). [start] after [stop]
+     * kernel did not return every URB; [close] moves any URB the kernel has not returned to the process-wide retained list (see the README, Rules). [start] after [stop]
      * returns [UacStatus.STATE].
      */
     public fun stop(): UacStatus = life.read {
